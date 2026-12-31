@@ -970,18 +970,11 @@ pub const Job = struct {
         const pids = if (limits.pids_max) |p| try std.fmt.allocPrint(arena, "{d}", .{p}) else "max";
         if (write(arena, dir, "pids.max", pids) != .SUCCESS) return error.PidsLimitFailed;
         j = try j.split(arena);
-        // A directory left by a runner that died may be frozen (`Admission.govern`): its steps
-        // would never run. Reset in the job and in its steps; a kernel without the freezer has no
-        // file, which is no error.
-        for ([_][]const u8{ j.dir, j.stepsDir() }) |d| switch (write(arena, d, "cgroup.freeze", "0")) {
-            .SUCCESS, .NOENT => {},
-            else => return error.FreezeResetFailed,
-        };
         return j;
     }
 
     /// What a step left running moved to a child of `steps`, so that the steps after it can have
-    /// their own beside it, each killed for memory as a group and paused with `steps`. Of what was
+    /// their own beside it, each killed for memory as a group. Of what was
     /// left, a kill takes only the process that ran out, as on GitHub: not a server beside it, nor
     /// the PID 1 under every later step. False when it forks faster than it can be moved: all then
     /// stay one cgroup, without the group kill.
@@ -1933,103 +1926,6 @@ test "native cgroup: a job's priority is its cpu.weight, io.weight and memory.lo
     try std.testing.expectEqualStrings("300", std.mem.trim(u8, try tmp.dir.readFile(io, "cpu.weight", &buf), "\n\x00"));
     try std.testing.expectEqualStrings("default 300", std.mem.trim(u8, try tmp.dir.readFile(io, "io.weight", &buf), "\n\x00"));
     try std.testing.expectEqualStrings("314572800", std.mem.trim(u8, try tmp.dir.readFile(io, "memory.low", &buf), "\n\x00"));
-}
-
-fn busyTicks(arena: Allocator, io: std.Io, pid: std.posix.pid_t) !u64 {
-    const path = try std.fmt.allocPrint(arena, "/proc/{d}/stat", .{pid});
-    var buf: [1024]u8 = undefined;
-    const text = try std.Io.Dir.cwd().readFile(io, path, &buf);
-    // utime is the 14th field, counted after the `)` that ends the command's name.
-    var it = std.mem.tokenizeScalar(u8, text[std.mem.lastIndexOfScalar(u8, text, ')').? + 1 ..], ' ');
-    var n: usize = 0;
-    while (it.next()) |f| : (n += 1) if (n == 11) return try std.fmt.parseInt(u64, f, 10);
-    return error.TestUnexpectedResult;
-}
-
-test "native cgroup: under pressure the lower job's steps are frozen and use no CPU, the higher job's go on, and the pause ends" {
-    if (linux.geteuid() != 0) return error.SkipZigTest;
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var raw: [8]u8 = undefined;
-    io.random(&raw);
-    const hex = std.fmt.bytesToHex(raw, .lower);
-    const top = try std.fmt.allocPrint(arena, "{s}/zig-runner-test-{s}", .{ mount_point, &hex });
-    defer (Job{ .dir = top }).remove(arena, io);
-    ensure(arena, top) catch return error.SkipZigTest;
-    const set: Limits = .{ .memory_max = 1 << 30, .pids_max = 64, .memory_total = 1 << 30 };
-    const hi = try Job.make(arena, io, top, "hi", set);
-    const lo = try Job.make(arena, io, top, "lo", set);
-    const lo_done = lo.limitPriority(arena, priority.low, 0);
-    const hi_done = hi.limitPriority(arena, priority.high, 64 << 20);
-    // The cpu controller is the one that must be there; io depends on the host's scheduler.
-    try std.testing.expect(lo_done.cpu and hi_done.cpu);
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("300\n", try readIn(io, hi.dir, "cpu.weight", &buf));
-    try std.testing.expectEqualStrings("35\n", try readIn(io, lo.dir, "cpu.weight", &buf));
-    var slots: [2]admission.Admission.Slot = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=50.00 avg60=0.00 avg300=0.00 total=0\n" });
-    const pressure = try std.fmt.allocPrint(arena, "{s}/pressure", .{try tmp.dir.realPathFileAlloc(io, ".", arena)});
-    var pool: admission.Admission = .init(io, .{ .priority = .{ .freeze = true } }, &slots);
-    pool.paths.pressure = pressure;
-    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-    for (&slots, [_]Job{ hi, lo }, [_]u8{ priority.high, priority.low }) |*s, j, level| {
-        s.* = .{ .started_ms = now_ms, .native = true, .level = level, .est_mb = 64 };
-        @memcpy(s.cgroup_buf[0..j.dir.len], j.dir);
-        s.cgroup_len = j.dir.len;
-    }
-    var spin: [2]std.process.Child = undefined;
-    for (&spin, [_]Job{ hi, lo }) |*c, j| {
-        c.* = try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", "while :; do :; done" } });
-        const pid = try std.fmt.allocPrint(arena, "{d}", .{c.id.?});
-        try std.testing.expect(write(arena, j.stepsDir(), "cgroup.procs", pid) == .SUCCESS);
-    }
-    defer for (&spin) |*c| c.kill(io);
-    // The tick freezes the lower job's steps.
-    pool.tick();
-    try std.testing.expect(slots[1].paused and !slots[0].paused);
-    io.sleep(.fromMilliseconds(300), .awake) catch {};
-    try std.testing.expect(std.mem.indexOf(u8, try readIn(io, lo.stepsDir(), "cgroup.events", &buf), "frozen 1") != null);
-    const lo_before = try busyTicks(arena, io, spin[1].id.?);
-    const hi_before = try busyTicks(arena, io, spin[0].id.?);
-    io.sleep(.fromMilliseconds(600), .awake) catch {};
-    try std.testing.expectEqual(lo_before, try busyTicks(arena, io, spin[1].id.?));
-    try std.testing.expect(try busyTicks(arena, io, spin[0].id.?) > hi_before);
-    // Calm again: it goes on and runs.
-    try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" });
-    pool.tick();
-    try std.testing.expect(!slots[1].paused);
-    io.sleep(.fromMilliseconds(600), .awake) catch {};
-    try std.testing.expect(try busyTicks(arena, io, spin[1].id.?) > lo_before);
-    // The job's own cgroup was never frozen, nor was anything outside the steps.
-    try std.testing.expect(std.mem.indexOf(u8, try readIn(io, lo.dir, "cgroup.events", &buf), "frozen 0") != null);
-}
-
-test "native cgroup: a job's directory left frozen is thawed when it is made again" {
-    if (linux.geteuid() != 0) return error.SkipZigTest;
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var raw: [8]u8 = undefined;
-    io.random(&raw);
-    const hex = std.fmt.bytesToHex(raw, .lower);
-    const top = try std.fmt.allocPrint(arena, "{s}/zig-runner-test-{s}", .{ mount_point, &hex });
-    defer (Job{ .dir = top }).remove(arena, io);
-    ensure(arena, top) catch return error.SkipZigTest;
-    const set: Limits = .{ .memory_max = 1 << 30, .pids_max = 64, .memory_total = 1 << 30 };
-    const first = try Job.make(arena, io, top, "left", set);
-    // A runner that died while the job was paused leaves its steps frozen (and the job's own).
-    try std.testing.expect(write(arena, first.stepsDir(), "cgroup.freeze", "1") == .SUCCESS);
-    var buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("1\n", try readIn(io, first.stepsDir(), "cgroup.freeze", &buf));
-    // The next job under that name reuses the directory, and finds it thawed.
-    const second = try Job.make(arena, io, top, "left", set);
-    try std.testing.expectEqualStrings("0\n", try readIn(io, second.stepsDir(), "cgroup.freeze", &buf));
-    try std.testing.expectEqualStrings("0\n", try readIn(io, second.dir, "cgroup.freeze", &buf));
 }
 
 test "native cgroup: an explicit --cpu-shares weight is written after the priority's, and so wins" {

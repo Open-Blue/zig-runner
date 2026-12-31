@@ -42,8 +42,6 @@ const fakeStep = @import("testing/steps.zig").fakeStep;
 const hasEnv = @import("testing/steps.zig").hasEnv;
 const envValue = @import("testing/steps.zig").envValue;
 
-const admission = @import("admission.zig");
-
 const Allocator = std.mem.Allocator;
 
 pub const ubuntu = @import("steps/ubuntu.zig");
@@ -231,9 +229,6 @@ pub const StepResult = struct {
     exit_code: i32 = 0,
     started_ms: i64 = 0,
     completed_ms: i64 = 0,
-    /// How long the job's priority paused the step (`Watch`): its `timeout-minutes` ran that
-    /// much longer.
-    paused_ms: i64 = 0,
 };
 
 /// A native job's teardown (`Backend.deinit`): the services, the cgroup, the network, the job's
@@ -444,12 +439,6 @@ pub const Watch = struct {
     /// The running step's log step, 0 when `begin` was not told one.
     step: u32 = 0,
     deadline_ms: i64 = 0,
-    /// How long the job has been paused (priority freeze). A step's deadline moves by what this
-    /// gained since `begin`, so a pause never eats its `timeout-minutes`; null: never paused.
-    paused: ?admission.PauseClock = null,
-    paused_base_ms: i64 = 0,
-    /// How long the step that `end` ended was paused, for its `step-end:` line.
-    last_paused_ms: i64 = 0,
     /// The running step keeps running through a cancel, until the grace period ends
     /// (`survivesCancel`).
     survives_cancel: bool = false,
@@ -491,27 +480,22 @@ pub const Watch = struct {
     pub fn begin(w: *Watch, step: u32, deadline_ms: i64, survives_cancel: bool) void {
         w.mu.lockUncancelable(w.io);
         defer w.mu.unlock(w.io);
-        w.beginLocked(step, w.pausedTotal(), deadline_ms, survives_cancel);
+        w.beginLocked(step, deadline_ms, survives_cancel);
     }
 
-    /// `begin` for a step given `timeout_ms` from now (0: none). The job's pause so far is read
-    /// before the deadline is taken, so a pause under way as the step starts never takes from
-    /// its timeout, however long the start waits for `mu` or the gate's lock: taken the other
-    /// way round, the pause in that wait was in the base and not added to the deadline.
+    /// `begin` for a step given `timeout_ms` from now (0: none).
     pub fn start(w: *Watch, step: u32, timeout_ms: i64, survives_cancel: bool) void {
         w.mu.lockUncancelable(w.io);
         defer w.mu.unlock(w.io);
-        const base = w.pausedTotal();
         const deadline_ms = if (timeout_ms > 0) deadlineNow(w.io) + timeout_ms else 0;
-        w.beginLocked(step, base, deadline_ms, survives_cancel);
+        w.beginLocked(step, deadline_ms, survives_cancel);
     }
 
-    fn beginLocked(w: *Watch, step: u32, paused_base_ms: i64, deadline_ms: i64, survives_cancel: bool) void {
+    fn beginLocked(w: *Watch, step: u32, deadline_ms: i64, survives_cancel: bool) void {
         w.in_step = true;
         w.step = step;
         w.ladder = null;
         w.deadline_ms = deadline_ms;
-        w.paused_base_ms = paused_base_ms;
         w.survives_cancel = survives_cancel;
         w.interrupt = .none;
         w.cancel_pending = false;
@@ -528,7 +512,6 @@ pub const Watch = struct {
     pub fn end(w: *Watch) Interrupt {
         w.mu.lockUncancelable(w.io);
         defer w.mu.unlock(w.io);
-        w.last_paused_ms = if (w.in_step) w.pausedTotal() - w.paused_base_ms else 0;
         w.in_step = false;
         w.step = 0;
         w.ladder = null;
@@ -572,9 +555,7 @@ pub const Watch = struct {
             w.cancel_pending = false;
             return;
         }
-        if (w.in_step and w.deadline_ms > 0 and now > w.deadline_ms + w.pausedSince() and
-            w.stop(now, .timed_out, note))
-        {
+        if (w.in_step and w.deadline_ms > 0 and now > w.deadline_ms and w.stop(now, .timed_out, note)) {
             w.deadline_ms = 0;
             return;
         }
@@ -586,16 +567,6 @@ pub const Watch = struct {
             w.stall_len = line.len;
             w.interrupt = .memory_stalled;
         };
-    }
-
-    /// The job's whole paused time so far (0 where nothing can pause it).
-    fn pausedTotal(w: *const Watch) i64 {
-        return if (w.paused) |p| p.total() else 0;
-    }
-
-    /// What the running step has been paused for: its deadline is that much later.
-    fn pausedSince(w: *const Watch) i64 {
-        return @max(0, w.pausedTotal() - w.paused_base_ms);
     }
 
     /// What the control needs of the job's cancel limit to stop a step.
@@ -721,10 +692,6 @@ pub const Options = struct {
     /// (`RUNNER_PROVISIONED_IMAGE`); `provisioned_pins` is what it pins (tests give their own).
     provisioned_image: bool = true,
     provisioned_pins: @import("steps/provisioned.zig").Pins = @import("steps/provisioned.zig").pinned,
-    /// How long the job has been paused by its priority: its steps' deadlines move by it
-    /// (`Watch.paused`) and "Complete job" says it. `runNative` gives the job's gate's; tests give
-    /// their own.
-    pause: ?admission.PauseClock = null,
     /// Key under which output lines are written to the sink.
     sink_job_id: u64 = 0,
     /// The name the runner registered under (`runner.name`, RUNNER_NAME).
@@ -1583,7 +1550,6 @@ fn runActionStep(
         else => unreachable,
     };
     const intr = watch.end();
-    res.paused_ms = watch.last_paused_ms;
     // However it ended, a step stopped was stopped, as on GitHub (`ThrowIfCancellationRequested`):
     // an exec's failure here, a Dockerfile's `RUN` for one, is the stop's doing.
     if (intr != .none) {
@@ -1639,7 +1605,6 @@ fn runResolvedStep(
     const name = if (step.context_name.len > 0) step.context_name else step.id;
     const ran = x.execScript(num, num, resolved, name, secret, mounts);
     const intr = watch.end();
-    res.paused_ms = watch.last_paused_ms;
     // However it ended, a step stopped was stopped, as on GitHub (`ThrowIfCancellationRequested`):
     // an exec's failure here, a Dockerfile's `RUN` for one, is the stop's doing.
     if (intr != .none) {
@@ -1730,33 +1695,12 @@ fn runSteps(
     arena: Allocator,
     io: std.Io,
     opts_in: Options,
-    job: job_mod.Job,
+    job_in: job_mod.Job,
     sh: *JobLog,
     results: []StepResult,
     control: Control,
     /// The job's native backend (`runNative`): the base is made there, and each exec goes there
     /// (`Exec.execScript`).
-    native: *Backend,
-) !Result {
-    // A native job's pauses are its gate's (`admission.Gate.pausedMs`).
-    var opts = opts_in;
-    if (opts.pause == null) if (native.gate) |g| {
-        opts.pause = g.pauseClock();
-    };
-    var result = try runStepsPaused(arena, io, opts, job, sh, results, control, native);
-    // On every way out, a failed job's too: "Complete job" says how long the job was paused.
-    try pausedNote(arena, opts.pause, &result);
-    return result;
-}
-
-fn runStepsPaused(
-    arena: Allocator,
-    io: std.Io,
-    opts_in: Options,
-    job_in: job_mod.Job,
-    sh: *JobLog,
-    results: []StepResult,
-    control: Control,
     native: *Backend,
 ) !Result {
     // Its container's `ports:`, `volumes:` and `options:` are made literal below
@@ -1827,8 +1771,6 @@ fn runStepsPaused(
     ev.hash_files = .{ .ptr = &x, .hashFn = Exec.hashFiles };
 
     var watch: Watch = .{ .io = io, .control = control, .cancel = opts.cancel, .log = sh };
-    // A pause by the job's priority moves its steps' deadlines (`Watch.paused`).
-    watch.paused = opts.pause;
     var watching: ?std.Io.Future(void) = null;
     if (control.abortFn != null) watching = io.concurrent(Watch.run, .{&watch}) catch null;
     x.watch = &watch;
@@ -1944,20 +1886,6 @@ fn finishJob(x: *Exec, opts: Options, results: []StepResult) !Result {
     try jobOutputs(arena, x.ev, x.sh, job.*, &result);
     try environmentUrl(arena, x.ev, x.sh, job.*, &result);
     return result;
-}
-
-/// "Complete job" says how long the job's priority paused it, when it did: its step and job
-/// timeouts were extended by that time (`Watch.paused`, `admission.Gate.pausedMs`). Pre and post
-/// scripts have no timeout of their own and no `step-end:` line: their pauses are only in this.
-fn pausedNote(arena: Allocator, pause: ?admission.PauseClock, result: *Result) !void {
-    const ms = (pause orelse return).total();
-    if (ms <= 0) return;
-    var lines: std.ArrayList([]const u8) = .empty;
-    try lines.appendSlice(arena, result.output_lines);
-    try lines.append(arena, try std.fmt.allocPrint(arena, "Native steps: this job was paused " ++
-        "for {d}.{d} s by its priority (RUNNER_PRIORITY_FREEZE); its step and job timeouts " ++
-        "ran that much longer.", .{ @divTrunc(ms, 1000), @divTrunc(@mod(ms, 1000), 100) }));
-    result.output_lines = lines.items;
 }
 
 /// Evaluates `environment.url` after the job outputs, as GitHub's runner does when it finishes a
@@ -2328,7 +2256,6 @@ fn failOnRunner(
         .exit_code = 1,
         .started_ms = res.started_ms,
         .completed_ms = std.Io.Clock.real.now(x.io).toMilliseconds(),
-        .paused_ms = res.paused_ms,
     };
     x.sh.append(num, try std.fmt.allocPrint(x.arena, "Runner error: {s}", .{x.err_msg}));
     if (observer) |o| o.finished(num, res.*);
@@ -2481,82 +2408,6 @@ test "a step past its timeout is stopped, and only that step" {
     try std.testing.expectEqual(Watch.Interrupt.none, w.end());
 }
 
-/// A job's paused time that the test sets by hand.
-const FakePaused = struct {
-    n: std.atomic.Value(i64) = .init(0),
-
-    fn set(f: *FakePaused, ms: i64) void {
-        f.n.store(ms, .release);
-    }
-
-    fn clock(f: *const FakePaused) admission.PauseClock {
-        return .{ .counter = &f.n };
-    }
-};
-
-test "a step paused for longer than its time left does not time out while paused, and does at the extended deadline" {
-    var f: FakeAbort = .{};
-    var p: FakePaused = .{ .n = .init(300) }; // paused before the step: not the step's
-    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null, .paused = p.clock() };
-    w.begin(0, 1_000, false);
-    f.in_flight = true;
-    // Paused from 500 on: the clock runs past the deadline and the step does not time out.
-    p.set(300 + 4_000);
-    w.tick(4_500);
-    try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    // Thawed at 4500 (paused 4000): the deadline is 1000 + 4000, and the step ran 1000 of it.
-    w.tick(5_000);
-    try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(5_001);
-    try std.testing.expectEqual(@as(u32, 1), f.aborted);
-    try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
-    try std.testing.expectEqual(@as(i64, 4_000), w.last_paused_ms);
-}
-
-test "pauses of one step add up, a pause under way at the step's end is counted to it, and the next step starts at none" {
-    var f: FakeAbort = .{};
-    var p: FakePaused = .{};
-    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = null, .paused = p.clock() };
-    w.begin(0, 1_000, false);
-    f.in_flight = true;
-    p.set(500); // a first pause, ended
-    w.tick(1_400);
-    p.set(500 + 700); // a second, under way
-    w.tick(1_800);
-    try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    // The step ends in the middle of the second pause: what ran of it is the step's.
-    try std.testing.expectEqual(Watch.Interrupt.none, w.end());
-    try std.testing.expectEqual(@as(i64, 1_200), w.last_paused_ms);
-    // The next step begins in the same pause: only what comes after counts for it.
-    w.begin(0, 3_000, false); // began at 2_000, 1_000 ms allowed
-    f.in_flight = true;
-    p.set(1_200 + 100);
-    w.tick(3_050); // 1_050 ms in the step, 100 of them paused
-    try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(3_101); // 1_101 in the step, 100 paused: past 1_000 + 100
-    try std.testing.expectEqual(@as(u32, 1), f.aborted);
-    try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
-    try std.testing.expectEqual(@as(i64, 100), w.last_paused_ms);
-    // A step that never ran has paused nothing.
-    try std.testing.expectEqual(Watch.Interrupt.none, w.end());
-    try std.testing.expectEqual(@as(i64, 0), w.last_paused_ms);
-}
-
-test "a cancel during a pause still stops the step, whatever the pause has added to its deadline" {
-    var f: FakeAbort = .{};
-    var c: Cancel = .{};
-    var p: FakePaused = .{};
-    var w: Watch = .{ .io = std.testing.io, .control = f.control(), .cancel = &c, .paused = p.clock() };
-    w.begin(0, 60_000, false);
-    f.in_flight = true;
-    p.set(30_000);
-    c.hard_deadline_ms.store(100_000, .release);
-    c.requested.store(true, .release);
-    w.tick(2_000);
-    try std.testing.expectEqual(@as(u32, 1), f.aborted);
-    try std.testing.expectEqual(Watch.Interrupt.cancelled, w.end());
-}
-
 /// A job's cgroup in `dir` as its processes spend 90 % of the time waiting for memory at its limit,
 /// from now until `stop`: its `memory.pressure` and `memory.events`, each replaced whole (a rename)
 /// every 20 ms, so a read never sees half of one.
@@ -2624,114 +2475,6 @@ test "a whole job: a step stalled at its job's memory limit fails as a memory ki
     };
     // Not a timeout's or a cancel's.
     try std.testing.expect(std.mem.indexOf(u8, r.text, "The operation was canceled") == null);
-}
-
-/// Ends the job's pause in `pool`'s slot 0, as `Admission.thaw` does once the steps are thawed, when
-/// its step has run `run_ms` while paused: past its timeout, and the watch's looks past that.
-const PauseEnd = struct {
-    pool: *admission.Admission,
-    fake: *FakeExec,
-    run_ms: i64,
-    /// How many times the step had been stopped when the pause ended.
-    stopped_while_paused: u32 = 0,
-    ended: bool = false,
-    /// When it ended, on `deadlineNow`'s clock.
-    thawed_ms: i64 = 0,
-
-    fn run(e: *PauseEnd) void {
-        const io = std.testing.io;
-        // From when the step runs, not from the job's start: what comes before it (a sandbox, a
-        // checkout) takes as long as the machine makes it, over a second under load.
-        while (!e.fake.holding.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch return;
-        io.sleep(.fromMilliseconds(e.run_ms), .awake) catch return;
-        e.pool.mu.lockUncancelable(io);
-        defer e.pool.mu.unlock(io);
-        e.stopped_while_paused = e.fake.aborted.load(.acquire);
-        const s = &e.pool.slots[0];
-        e.thawed_ms = deadlineNow(io);
-        s.paused_total_ms += e.thawed_ms - s.paused_since_ms;
-        s.paused = false;
-        e.ended = true;
-    }
-};
-
-test "a whole job: a step paused longer than its timeout is not stopped while paused, only at the extended deadline, and the pause is reported" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var hog = testStep("hog");
-    hog.timeout_minutes = .{ .lit = "1" };
-    const steps = [_]job_mod.Step{hog};
-    // The job's gate slot is paused from the start, and the step's minute is 300 ms. The pause
-    // ends once the step has run 700 ms of it: its 300 ms, and two of the watch's 200 ms looks.
-    var slots = [_]admission.Admission.Slot{.{}};
-    var pool: admission.Admission = .init(io, .{}, &slots);
-    var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
-    var fake: FakeExec = .{ .arena = arena, .answers = &.{.{ .hold = true }} };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var ends: std.Io.Writer.Allocating = .init(arena);
-    slots[0].paused = true;
-    slots[0].paused_since_ms = deadlineNow(io);
-    var pause_end: PauseEnd = .{ .pool = &pool, .fake = &fake, .run_ms = 700 };
-    var ending = try io.concurrent(PauseEnd.run, .{&pause_end});
-    defer ending.cancel(io);
-    const res = (try runFaked(arena, &tmp, &fake, .{
-        .test_timeout_unit_ms = 300,
-        .pause = gate.pauseClock(),
-        .step_ends = &ends,
-    }, testJob(&steps))).res;
-    const done_ms = deadlineNow(io);
-    // Done by now, unless the step ended before it held (and then `ended` says so).
-    ending.cancel(io);
-    // Not stopped while paused, though it ran past its timeout; stopped once the pause was over.
-    try std.testing.expect(pause_end.ended);
-    try std.testing.expectEqual(@as(u32, 0), pause_end.stopped_while_paused);
-    try std.testing.expectEqual(@as(u32, 1), fake.aborted.load(.acquire));
-    // At the extended deadline: the step had its whole 300 ms after the pause, as it had none
-    // before it.
-    try std.testing.expect(done_ms - pause_end.thawed_ms >= 300);
-    try std.testing.expectEqual(Outcome.failure, res.steps[0].outcome);
-    // The step's pause: at least what it ran paused, at most the job's.
-    const pause_was = slots[0].paused_total_ms;
-    try std.testing.expect(res.steps[0].paused_ms >= 700 and res.steps[0].paused_ms <= pause_was);
-    try std.testing.expect(std.mem.indexOf(u8, ends.written(), " paused_ms=") != null);
-    // "Complete job" says the job's pause, as it was.
-    const said = try std.fmt.allocPrint(arena, "this job was paused for {d}.{d} s by its priority", .{
-        @divTrunc(pause_was, 1000), @divTrunc(@mod(pause_was, 1000), 100),
-    });
-    var told = false;
-    for (res.output_lines) |l| told = told or std.mem.indexOf(u8, l, said) != null;
-    try std.testing.expect(told);
-}
-
-test "a pause under way as a step starts takes nothing from its timeout, however long the start waits for the gate" {
-    const io = std.testing.io;
-    var f: FakeAbort = .{};
-    var slots = [_]admission.Admission.Slot{.{}};
-    var pool: admission.Admission = .init(io, .{}, &slots);
-    var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
-    var w: Watch = .{ .io = io, .control = f.control(), .cancel = null, .paused = gate.pauseClock() };
-    slots[0].paused = true;
-    slots[0].paused_since_ms = deadlineNow(io);
-    // The gate's lock is held as the step starts (a thaw, another runner's check), with the job
-    // paused all the while.
-    pool.mu.lockUncancelable(io);
-    var starting = try io.concurrent(Watch.start, .{ &w, 1, 300, false });
-    try io.sleep(.fromMilliseconds(200), .awake);
-    // The pause ends as the lock is let go: from here the step has its whole 300 ms.
-    const thawed = deadlineNow(io);
-    slots[0].paused_total_ms = thawed - slots[0].paused_since_ms;
-    slots[0].paused = false;
-    pool.mu.unlock(io);
-    starting.await(io);
-    f.in_flight = true;
-    w.tick(thawed + 300);
-    try std.testing.expectEqual(@as(u32, 0), f.aborted);
-    w.tick(thawed + 10_000);
-    try std.testing.expectEqual(@as(u32, 1), f.aborted);
-    try std.testing.expectEqual(Watch.Interrupt.timed_out, w.end());
 }
 
 test "a deadline passed between a step's queries stops its next query" {

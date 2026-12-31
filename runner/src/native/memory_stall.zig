@@ -17,8 +17,7 @@
 //! `RUNNER_NATIVE_MEMORY_STALL_PCT` (50 % by default) of the time stalled on memory and its limit
 //! was being reached all along, up to the last sample. A build that only uses its memory (a compile
 //! that fills the page cache, which the kernel reclaims at the limit as it goes) reaches its limit
-//! too, but its `full` stays near 0: one process making progress is enough to keep it there. A job
-//! frozen by its priority (`cgroup.freeze`) is stalled on nothing.
+//! too, but its `full` stays near 0: one process making progress is enough to keep it there.
 //!
 //! The window is judged by sixteen samples across it (`slots`), so the share is the window's
 //! average, not one moment's, and a short stall inside a long healthy step never adds up to it.

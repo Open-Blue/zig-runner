@@ -45,7 +45,7 @@ pub const Waiting = struct {
 
 /// A waiting job as the gate sees it: its key (what jobs of its name were learned to take) and
 /// whether it is one the runner would give a trusted job's reservation.
-pub const Candidate = struct {
+const Candidate = struct {
     job: Waiting,
     key: u64,
     trusted: bool,

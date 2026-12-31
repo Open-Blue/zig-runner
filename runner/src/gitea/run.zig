@@ -19,7 +19,6 @@ const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
 const Evaluator = @import("../steps/Evaluator.zig");
 const loop = @import("../loop.zig");
-const admission = @import("../admission.zig");
 const jobs = @import("../loop/job.zig");
 const client_mod = @import("client.zig");
 const convert = @import("job.zig");
@@ -59,19 +58,14 @@ const JobTimeout = struct {
     grace_ms: i64 = jobs.CancelWatch.cancelLimitMs(jobs.CancelWatch.default_grace_ms),
     /// A test counts in less than minutes.
     unit_ms: i64 = std.time.ms_per_min,
-    /// How long the job's priority has paused it: the limit is that much later, so a pause
-    /// never eats the job's `timeout-minutes`.
-    paused: ?admission.PauseClock = null,
     stop: std.atomic.Value(bool) = .init(false),
 
-    /// The job's limit, moved by the pauses of its place at the memory gate (null: never paused).
     pub fn of(
         io: std.Io,
         log: *sink.LogSink,
         cancel: *job_steps.Cancel,
         task_id: i64,
         minutes: i64,
-        gate: ?*admission.Gate,
     ) JobTimeout {
         return .{
             .io = io,
@@ -79,7 +73,6 @@ const JobTimeout = struct {
             .cancel = cancel,
             .task_id = task_id,
             .minutes = minutes,
-            .paused = if (gate) |g| g.pauseClock() else null,
         };
     }
 
@@ -87,8 +80,7 @@ const JobTimeout = struct {
         const started = std.Io.Clock.awake.now(w.io).toMilliseconds();
         const limit_ms = w.minutes *| w.unit_ms;
         while (!w.stop.load(.acquire)) {
-            const paused = if (w.paused) |p| p.total() else 0;
-            if (std.Io.Clock.awake.now(w.io).toMilliseconds() - started - paused >= limit_ms) break;
+            if (std.Io.Clock.awake.now(w.io).toMilliseconds() - started >= limit_ms) break;
             w.io.sleep(.fromMilliseconds(@min(100, @max(1, limit_ms))), .awake) catch return;
         } else return;
         w.cancel.requestBecause(job_steps.deadlineNow(w.io) + w.grace_ms, .job_timeout);
@@ -294,7 +286,7 @@ fn runJob(
 
     // The instance's cancel arrives through the pump (`Reporter.reportStateLocked`); the job's
     // own limit and the runner's stop are watched here, and go down the same ladder.
-    var timeout = JobTimeout.of(c.io, c.log, cancel, t_id, jobTimeout(c.arena, &job, converted.timeout_minutes), c.gate);
+    var timeout = JobTimeout.of(c.io, c.log, cancel, t_id, jobTimeout(c.arena, &job, converted.timeout_minutes));
     var timing: ?std.Io.Future(void) = c.io.concurrent(JobTimeout.run, .{&timeout}) catch null;
     defer if (timing) |*f| {
         timeout.stop.store(true, .release);
@@ -377,63 +369,6 @@ test "a job's timeout is its whole minutes, and 360 when it says none or nonsens
     try std.testing.expectEqual(@as(i64, 360), timeoutMinutes("soon"));
     try std.testing.expectEqual(@as(i64, 360), timeoutMinutes("nan"));
     try std.testing.expectEqual(@as(i64, 366 * 24 * 60), timeoutMinutes("1e12"));
-}
-
-test "a job paused for longer than its timeout is not cancelled while paused, and is when the extended limit ends" {
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    var cancel: job_steps.Cancel = .{};
-    const start = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
-    // 200 ms of timeout, paused for 400 ms: the job is cancelled at 600 ms, not at 200.
-    const pause: std.atomic.Value(i64) = .init(400);
-    var w: JobTimeout = .{ .io = std.testing.io, .log = &log, .cancel = &cancel, .task_id = 5, .minutes = 200, .unit_ms = 1, .paused = .{ .counter = &pause } };
-    w.run();
-    const took = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - start;
-    try std.testing.expect(took >= 600);
-    try std.testing.expect(cancel.requested.load(.acquire));
-    try std.testing.expectEqual(job_steps.Cancel.Why.job_timeout, cancel.why.load(.acquire));
-
-    // The same job never paused ends at its limit: the control.
-    var plain_cancel: job_steps.Cancel = .{};
-    const t0 = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
-    var plain: JobTimeout = .{ .io = std.testing.io, .log = &log, .cancel = &plain_cancel, .task_id = 6, .minutes = 200, .unit_ms = 1 };
-    plain.run();
-    try std.testing.expect(std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - t0 >= 200);
-}
-
-test "a job's gate pauses move its limit: a job paused for longer than its limit is cancelled only after it" {
-    const io = std.testing.io;
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
-    var cancel: job_steps.Cancel = .{};
-    var slots = [_]admission.Admission.Slot{.{}};
-    var pool: admission.Admission = .init(io, .{}, &slots);
-    var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
-    const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
-    // Paused for 600 ms from the start, banked as `Admission.thaw` does; a 200 ms limit (in ms).
-    slots[0].paused = true;
-    slots[0].paused_since_ms = t0;
-    var ending = try io.concurrent(struct {
-        fn end(p: *admission.Admission) void {
-            std.testing.io.sleep(.fromMilliseconds(600), .awake) catch return;
-            p.mu.lockUncancelable(std.testing.io);
-            defer p.mu.unlock(std.testing.io);
-            const s = &p.slots[0];
-            s.paused_total_ms += std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - s.paused_since_ms;
-            s.paused = false;
-        }
-    }.end, .{&pool});
-    defer ending.cancel(io);
-    var w: JobTimeout = .of(io, &log, &cancel, 8, 200, &gate);
-    w.unit_ms = 1;
-    w.run();
-    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - t0 >= 790);
-    try std.testing.expectEqual(job_steps.Cancel.Why.job_timeout, cancel.why.load(.acquire));
-    // No gate: nothing moves it.
-    const plain: JobTimeout = .of(io, &log, &cancel, 9, 1, null);
-    try std.testing.expect(plain.paused == null);
 }
 
 test "a job past its timeout is cancelled as a timeout, with a grace; one that ended first is not" {

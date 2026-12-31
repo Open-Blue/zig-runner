@@ -863,9 +863,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_PRIORITY_DEFAULT")) |v| pr.default = try level(v);
         if (environ.get("RUNNER_PRIORITY_ENV_MAX")) |v| pr.env_max = try level(v);
         if (environ.get("RUNNER_PRIORITY_AGE_SECS")) |v| pr.age_step_ms = try secs(v) *| std.time.ms_per_s;
-        if (environ.get("RUNNER_PRIORITY_FREEZE")) |v| pr.freeze = try boolean(v);
-        if (environ.get("RUNNER_PRIORITY_FREEZE_PRESSURE")) |v| pr.freeze_pressure = try percent(v) * 100;
-        if (environ.get("RUNNER_PRIORITY_FREEZE_MAX_SECS")) |v| pr.freeze_max_ms = try secs(v) *| std.time.ms_per_s;
         if (environ.get("RUNNER_STOP_GRACE_SECS")) |v| c.stop_grace_secs = try secs(v);
         if (environ.get("RUNNER_IDLE_EXIT")) |v| c.idle_exit_secs = try duration(v);
         if (environ.get("RUNNER_TRUSTED_REFS")) |v| c.trusted_refs = v;
@@ -992,9 +989,6 @@ pub const Config = struct {
         else if (eq(key, "priority-default")) l.priority.default = try level(val) //
         else if (eq(key, "priority-env-max")) l.priority.env_max = try level(val) //
         else if (eq(key, "priority-age-secs")) l.priority.age_step_ms = try secs(val) *| std.time.ms_per_s //
-        else if (eq(key, "priority-freeze")) l.priority.freeze = try boolean(val) //
-        else if (eq(key, "priority-freeze-pressure")) l.priority.freeze_pressure = try percent(val) * 100 //
-        else if (eq(key, "priority-freeze-max-secs")) l.priority.freeze_max_ms = try secs(val) *| std.time.ms_per_s //
         else if (eq(key, "stop-grace-secs")) c.stop_grace_secs = try secs(val) //
         else if (eq(key, "idle-exit")) c.idle_exit_secs = try duration(val) //
         else if (eq(key, "trusted-refs")) c.trusted_refs = val //
@@ -1845,7 +1839,7 @@ test "the memory gate is on by default, with limits from the environment or flag
     }, set.admission_limits);
     const native = try Config.load(&env, &.{ "runner", "--native-mem-per-job-mb=0" });
     try std.testing.expectEqual(@as(u32, 0), native.admission_limits.native_per_job_mb);
-    for ([_][:0]const u8{ "--mem-per-job-mb=1", "--backend=native", "--database-url=x" }) |gone|
+    for ([_][:0]const u8{ "--mem-per-job-mb=1", "--backend=native", "--database-url=x", "--priority-freeze=true" }) |gone|
         try std.testing.expectError(error.UnknownFlag, Config.load(&env, &.{ "runner", gone }));
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{ "runner", "--max-mem-pressure=101" }));
     try env.put("RUNNER_ADMISSION", "false");
@@ -1976,17 +1970,11 @@ test "priority settings from the environment and flags" {
     try env.put("RUNNER_PRIORITY_DEFAULT", "low");
     try env.put("RUNNER_PRIORITY_ENV_MAX", "8");
     try env.put("RUNNER_PRIORITY_AGE_SECS", "30");
-    try env.put("RUNNER_PRIORITY_FREEZE", "true");
-    try env.put("RUNNER_PRIORITY_FREEZE_PRESSURE", "15");
-    try env.put("RUNNER_PRIORITY_FREEZE_MAX_SECS", "45");
     const c = try Config.load(&env, &.{ "runner", "--priority-age-secs=0" });
     try std.testing.expectEqualStrings("/etc/zig-runner/priority", c.priority_policy);
     try std.testing.expectEqual(@as(u8, 1), c.admission_limits.priority.default);
     try std.testing.expectEqual(@as(u8, 8), c.admission_limits.priority.env_max);
     try std.testing.expectEqual(@as(u32, 0), c.admission_limits.priority.age_step_ms);
-    try std.testing.expect(c.admission_limits.priority.freeze);
-    try std.testing.expectEqual(@as(u32, 1500), c.admission_limits.priority.freeze_pressure);
-    try std.testing.expectEqual(@as(u32, 45_000), c.admission_limits.priority.freeze_max_ms);
     try env.put("RUNNER_PRIORITY_DEFAULT", "urgent");
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{"runner"}));
 }

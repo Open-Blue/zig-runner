@@ -1,0 +1,6 @@
+component: Memory and disk
+kind: Removed
+body: 'Pausing jobs of low priority under memory pressure (`RUNNER_PRIORITY_FREEZE` and its two settings), off by default. Priorities still order the jobs and share out processor, disk and memory.'
+time: 2026-12-31T01:30:00.000000-05:00
+custom:
+    PR: "1038"
