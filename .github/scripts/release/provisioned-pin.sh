@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
 pin_file=runner/src/steps/provisioned_pin.zig
+ubuntu_file=runner/src/steps/ubuntu.zig
+layout_file=runner/src/steps/provisioned.zig
 registry=https://ghcr.io/v2/open-blue/zig-runner-base
 label=dev.zig-runner.provision-fingerprint
 accept='application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
@@ -15,37 +17,56 @@ pin_of() {
 	}' "$pin_file"
 }
 
-bin=''
-build_dir=''
-cleanup() { [[ -z $build_dir ]] || rm -rf "$build_dir"; }
-trap cleanup EXIT
-runner_bin() {
-	[[ -z $bin ]] || return 0
-	if [[ -n ${ZIG_RUNNER_BIN:-} ]]; then
-		bin=$ZIG_RUNNER_BIN
-		return
-	fi
-	build_dir=$(mktemp -d)
-	printf 'provisioned-pin' >"$build_dir/version"
-	pushd runner >/dev/null
-	# shellcheck source=.github/scripts/build/zig-modules.sh
-	. ../.github/scripts/build/zig-modules.sh
-	zig_modules "$build_dir" "$build_dir/version" -OReleaseSafe
-	zig build-exe "${modules[@]}" --name runner -femit-bin="$build_dir/runner" >&2
-	popd >/dev/null
-	bin=$build_dir/runner
+fingerprints() {
+	local dir
+	dir=$(mktemp -d)
+	trap 'rm -rf "$dir"' RETURN
+	ln -s "$PWD/runner/src" "$dir/src"
+	echo 'pub const provisioned = @import("src/steps/provisioned.zig");' >"$dir/runner.zig"
+	zig run --cache-dir "$dir/cache" --dep runner -Mroot=.github/tools/provisioned_plan.zig \
+		-Mrunner="$dir/runner.zig"
 }
 
-fingerprints() {
-	runner_bin
-	local out='{}' v base fp script
-	for v in "${variants[@]}"; do
-		read -r base fp < <("$bin" "--provisioned-image=$v")
-		script=$("$bin" "--provision-script=$v")
-		out=$(jq -c --arg v "$v" --arg base "$base" --arg fp "$fp" --arg script "$script" \
-			'.[$v] = {base: $base, fingerprint: $fp, script: $script}' <<<"$out")
+replace() {
+	local file=$1 new
+	shift
+	new=$(mktemp)
+	sed -E "$@" "$file" >"$new" && cat "$new" >"$file"
+	rm -f "$new"
+}
+
+refresh() {
+	local hub tag digest today
+	hub=$(curl -fsS --retry 2 \
+		'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/ubuntu:pull' |
+		jq -r .token) || {
+		echo "provisioned-pin: could not get an anonymous token from Docker Hub" >&2
+		return 75
+	}
+	for tag in 24.04 26.04; do
+		digest=$(curl -fsS --retry 2 -o /dev/null -D - -H "Authorization: Bearer $hub" -H "Accept: $accept" \
+			"https://registry-1.docker.io/v2/library/ubuntu/manifests/$tag" |
+			tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" { print $2 }') || digest=''
+		if [[ ! $digest =~ ^sha256:[a-f0-9]{64}$ ]]; then
+			echo "provisioned-pin: could not get the digest of ubuntu:$tag from Docker Hub" >&2
+			return 75
+		fi
+		replace "$ubuntu_file" "/\"ubuntu:$tag\" \+\+$/{n;s/@sha256:[a-f0-9]{64}/@$digest/;}"
+		grep -qF "@$digest" "$ubuntu_file" || {
+			echo "provisioned-pin: found no pin of ubuntu:$tag to replace in $ubuntu_file" >&2
+			return 1
+		}
+		echo "provisioned-pin: ubuntu:$tag@$digest"
 	done
-	echo "$out"
+	today=$(date -u +%F)
+	replace "$layout_file" "s/^const layout = \"zstd[^\"]*\";/const layout = \"zstd, $today\";/"
+	grep -qF "\"zstd, $today\"" "$layout_file" || {
+		echo "provisioned-pin: found no layout to date in $layout_file" >&2
+		return 1
+	}
+	replace "$pin_file" 's|^(    \.@"[^"]+" = ).*|\1.{ .fingerprint = "", .digest = "" },|'
+	echo "provisioned-pin: commit and push this, run the 'provisioned image' workflow on this branch," \
+		"then 'provisioned-pin.sh update'"
 }
 
 get_token() {
@@ -114,7 +135,6 @@ update() {
 		echo "provisioned-pin: could not get an anonymous token from ghcr.io" >&2
 		return 75
 	}
-	runner_bin
 	plan=$(fingerprints)
 	for v in "${variants[@]}"; do
 		fp=$(jq -r --arg v "$v" '.[$v].fingerprint' <<<"$plan")
@@ -125,7 +145,7 @@ update() {
 				"(workflow_dispatch, on this branch) first" >&2
 			return 1
 		fi
-		sed -i "s|^    \.@\"$v\" = .*|    .@\"$v\" = .{ .fingerprint = \"$fp\", .digest = \"$digest\" },|" "$pin_file"
+		replace "$pin_file" "s|^    \.@\"$v\" = .*|    .@\"$v\" = .{ .fingerprint = \"$fp\", .digest = \"$digest\" },|"
 		echo "provisioned-pin: $v: $fp-$v@$digest"
 	done
 	echo "provisioned-pin: written to $pin_file; run 'provisioned-pin.sh check' and commit it"
@@ -133,6 +153,7 @@ update() {
 
 case ${1:-} in
 fingerprints) fingerprints ;;
+refresh) refresh ;;
 update) update ;;
 check)
 	for v in "${variants[@]}"; do
@@ -142,7 +163,7 @@ check)
 	done
 	;;
 *)
-	echo "usage: provisioned-pin.sh check | fingerprints | update" >&2
+	echo "usage: provisioned-pin.sh check | fingerprints | refresh | update" >&2
 	exit 2
 	;;
 esac

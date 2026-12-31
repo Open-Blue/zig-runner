@@ -7,7 +7,7 @@ on:
       - runner/src/steps/ubuntu.zig
       - runner/src/steps/set_up.zig
       - runner/src/steps/provisioned.zig
-      - runner/src/main.zig
+      - .github/tools/provisioned_plan.zig
       - .github/workflows/provisioned-image.yml
       - .github/scripts/release/provisioned-pin.sh
   push:
@@ -17,7 +17,7 @@ on:
       - runner/src/steps/ubuntu.zig
       - runner/src/steps/set_up.zig
       - runner/src/steps/provisioned.zig
-      - runner/src/main.zig
+      - .github/tools/provisioned_plan.zig
       - .github/workflows/provisioned-image.yml
   workflow_dispatch:
 

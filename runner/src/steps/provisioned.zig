@@ -8,7 +8,7 @@
 //! exist yet. The pin carries the fingerprint it was published for, and `choose` gives the image
 //! only when that is still the current one: a stale pin means provisioning with apt, never running
 //! an image the current script did not make. A test fails the build in that state, so it is a pull
-//! request's to fix (`provisioned-pin.sh --update`), not a runner's to find.
+//! request's to fix (`provisioned-pin.sh update`), not a runner's to find.
 //!
 //! The native backend pulls it as any image (`Backend.fetchRootfs`), and falls back to
 //! provisioning when the pull fails.
@@ -64,8 +64,8 @@ pub const Variant = enum {
 
 const fingerprint_len = 12;
 
-/// How the workflow packs the image (provisioned-image.yml), named here because a tag is never
-/// replaced: the same files packed another way are another image to pull.
+/// How the workflow packs the image (provisioned-image.yml), and the day `provisioned-pin.sh refresh`
+/// last asked for new packages. Both are here because a tag is never replaced.
 const layout = "zstd";
 
 /// The script and the image it runs on, hashed: `sha256(image ++ "\n" ++ script ++ "\n" ++ layout)`,
@@ -179,7 +179,7 @@ test "a pin is used only for the script and image it was published for" {
     try std.testing.expect((try reference(arena, true, stale, .@"24.04-root")) == null);
 }
 
-test "the pins this build carries are for its provision scripts (provisioned-pin.sh --update after a change)" {
+test "the pins this build carries are for its provision scripts (provisioned-pin.sh update after a change)" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     for (std.enums.values(Variant)) |v| {
