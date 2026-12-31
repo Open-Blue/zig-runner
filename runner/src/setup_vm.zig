@@ -303,9 +303,7 @@ pub fn main(s: setup.Setup, o: setup.Options, target: setup.Target, sudo_user: ?
     if (!try h.waitFor(machine, 180, &.{ "sh", "-c", "cloud-init status | grep -q 'status: done'" }))
         return s.stop(.native, "its first boot did not finish in 3 minutes", .{});
     if (!try h.waitFor(machine, 60, &.{ "curl", "-sS", "-o", "/dev/null", "--max-time", "5", try origin(arena, o.url) }))
-        return s.stop(.native, "it cannot reach {s}. A firewall on this machine often blocks Incus's network. With ufw:\n" ++
-            "  sudo ufw allow in on incusbr0\n  sudo ufw route allow in on incusbr0\n  sudo ufw route allow out on incusbr0\n" ++
-            "With Docker, see docs/running.md, \"In a virtual machine\"", .{try origin(arena, o.url)});
+        return s.stop(.native, comptime std.mem.trimEnd(u8, @embedFile("embedded/setup-vm-blocked.txt.fmt"), "\n"), .{try origin(arena, o.url)});
 
     try s.say("Setting up the runner in it...", .{});
     const self = try std.process.executablePathAlloc(s.io, arena);
@@ -320,16 +318,8 @@ pub fn main(s: setup.Setup, o: setup.Options, target: setup.Target, sudo_user: ?
         return r.code;
     }
     _ = try h.run(&.{ "incus", "exec", machine, "--", "rm", "/root/zig-runner" });
-    try s.say(
-        \\
-        \\Done: runner {[runner]s} is registered and running in the virtual machine {[machine]s}.
-        \\  It runs jobs with:  runs-on: [{[labels]s}]
-        \\  It takes jobs from: main and tags starting with v. Any other job, pull requests too, fails.
-        \\  Log:                sudo incus exec {[machine]s} -- journalctl -u zig-runner@{[name]s} -f
-        \\  A shell in it:      sudo incus exec {[machine]s} -- bash
-        \\  Delete it:          sudo incus delete --force {[machine]s}, then remove the runner on its page
-        \\Run setup --vm again to add another.
-    , .{ .runner = registeredIn(r.said) orelse name, .machine = machine, .labels = o.labels, .name = name });
+    try s.out.print(@embedFile("embedded/setup-vm-done.txt.fmt"), .{ .runner = registeredIn(r.said) orelse name, .machine = machine, .labels = o.labels, .name = name });
+    try s.out.flush();
     return @backingInt(Exit.done);
 }
 

@@ -1,0 +1,25 @@
+Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--name=NAME] [--labels=LABELS] [--firewall] [--vm]
+
+Adds a self-hosted runner to this machine and starts it as a systemd service of its own.
+Each run adds one more, for the same repository or another.
+
+  --url=URL        the page of your repository or organization on GitHub, or on a Gitea or
+                   Forgejo instance: https://github.com/OWNER/REPO, https://git.example.com/ORG.
+                   The address of an instance alone is for all of it
+  --token=TOKEN    a runner registration token. Without it, setup offers to make one with
+                   your GitHub login (the gh CLI), or shows the page to copy it from.
+                   A personal access token works too: setup makes one with it, which needs
+                   "Administration: Read and write" on the repository ("Self-hosted runners:
+                   Read and write" on an organization). So does a Gitea or Forgejo access
+                   token, with write:repository, write:organization, write:user or (all of the
+                   instance) write:admin. Neither is kept.
+                   With --token=- it is read from standard input
+  --name=NAME      the runner's name here (default the repository's, then REPO-2, REPO-3)
+  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
+  --firewall       add the firewall rule a machine without one needs, without asking
+
+  --vm             put the runner in a virtual machine of its own (Incus), which starts with
+                   this machine
+  --cpus=N         its processors (default 4)
+  --memory=SIZE    its memory (default 8GiB, or half of a smaller machine's)
+  --overcommit     make it though this machine's memory or disk may not be enough for all

@@ -233,6 +233,7 @@ to docs or comments alone skips the heavy jobs.
 |---|---|
 | Format check | `zig fmt build.zig build.zig.zon src ../.github/tools`, in `runner/` |
 | ZLint (suppressed-errors) | Handle the error. If ignoring it is right, run `.github/scripts/lint/zlint.sh suppressed-errors --update` and say why in the pull request |
+| Files, not strings | A script, unit, config or help text of five lines or more goes in `runner/src/embedded/`, read with `@embedFile`. Tests may keep theirs |
 | Unsafe constructs ratchet | Avoid the new cast, or run `.github/scripts/lint/unsafe-ratchet.sh --update` and say why |
 | "N tests passed, fewer than expected" | Find the tests that are gone or now skip. If that is meant, lower `ZIG_TEST_MIN_PASSED` where the message's job sets it, and say why |
 | Workflow paths | A file that a workflow, a hook or [another repository](.github/outside-paths) uses has moved. Correct the path, or leave a forwarder |

@@ -1,0 +1,13 @@
+[Unit]
+Description=Drop traffic this machine would pass between its neighbours (zig-runner setup)
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=nft "add table ip filter; add chain ip filter FORWARD { type filter hook forward priority 0; policy drop; }"
+ExecStart=nft add rule ip filter FORWARD iifname "incusbr0" accept
+ExecStart=nft add rule ip filter FORWARD oifname "incusbr0" ct state established,related accept
+
+[Install]
+WantedBy=multi-user.target

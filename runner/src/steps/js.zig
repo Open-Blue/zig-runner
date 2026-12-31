@@ -39,35 +39,17 @@ const docker_action = @import("../native/docker_action.zig");
 const runtime_path = "/github/_runtime/node/node";
 const bin_dir = "/github/_runtime/bin";
 const shim_path = bin_dir ++ "/node";
-const node_shim =
-    \\#!/bin/sh
-    \\case "$1" in -v|--version) exec /github/_runtime/node/node -p process.version ;; esac
-    \\exec /github/_runtime/node/node "$@"
-    \\
-;
+const node_shim = @embedFile("../embedded/node-shim.sh");
 
 /// `npx` for actions that run a package's binary (FirebaseExtended/action-hosting-deploy runs
 /// `npx firebase-tools@<version> ...`). With Bun it is `bun x`, whose progress goes to stderr, so a
 /// tool's stdout (often JSON the action parses) stays clean. Bun has no `npm`.
 const bun_path = "/github/_runtime/node/bun";
-const npx_bun_shim =
-    \\#!/bin/sh
-    \\case "$1" in -y|--yes) shift ;; esac
-    \\exec /github/_runtime/node/bun x "$@"
-    \\
-;
+const npx_bun_shim = @embedFile("../embedded/npx-bun-shim.sh");
 /// With Node, npm's own package (from the same image) provides `npx` and `npm`.
 const npm_dir = "/github/_runtime/npm";
-const npx_node_shim =
-    \\#!/bin/sh
-    \\exec /github/_runtime/node/node /github/_runtime/npm/bin/npx-cli.js "$@"
-    \\
-;
-const npm_node_shim =
-    \\#!/bin/sh
-    \\exec /github/_runtime/node/node /github/_runtime/npm/bin/npm-cli.js "$@"
-    \\
-;
+const npx_node_shim = @embedFile("../embedded/npx-node-shim.sh");
+const npm_node_shim = @embedFile("../embedded/npm-node-shim.sh");
 
 /// The ids of a runtime's files (`runtimeQuery`'s answer): the files' host paths in the native
 /// store, the image pulled into it (`docker_action.find`), as `host:<path>` ids that the native
@@ -155,8 +137,7 @@ fn cxxRuntime(
 }
 
 /// Runs the musl Node with its own C++ runtime first on the library path.
-const node_fallback_wrapper = "#!/bin/sh\nLD_LIBRARY_PATH=" ++ fallback_dir ++
-    "/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} exec " ++ fallback_dir ++ "/node-musl \"$@\"\n";
+const node_fallback_wrapper = @embedFile("../embedded/node-fallback-musl.sh");
 
 fn fileMount(path: []const u8, id: []const u8) Mount {
     return .{ .file = .{ .path = path, .id = id, .permissions = 0o755 } };
@@ -210,15 +191,9 @@ const musl_dir = "/github/_runtime/musl";
 const fallback_dir = "/github/_runtime/fallback";
 const fallback_path = fallback_dir ++ "/node";
 
-/// On musl, `runtime_path` (and `bun_path`) start the binary with its C++ runtime found.
-fn muslWrapper(arena: Allocator, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(
-        arena,
-        "#!/bin/sh\nLD_LIBRARY_PATH=" ++ lib_dir ++ "${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}} " ++
-            "exec " ++ musl_dir ++ "/{s} \"$@\"\n",
-        .{name},
-    );
-}
+/// On musl, `runtime_path` and `bun_path` start the binary with its C++ runtime found.
+const musl_node = @embedFile("../embedded/node-musl.sh");
+const musl_bun = @embedFile("../embedded/bun-musl.sh");
 
 /// Runs a JavaScript action's `main` with the configured runtime (Bun by default, see SPEC §6).
 pub fn runJs(
@@ -411,7 +386,7 @@ pub fn appendJsRuntimeMounts(x: *Exec, num: u32, mounts: *std.ArrayList(Mount)) 
         };
         try mounts.append(arena, .{ .dir = .{ .path = lib_dir, .id = libs_id } });
         try mounts.append(arena, fileMount(musl_dir ++ "/node", bin));
-        try mounts.append(arena, newFileMount(runtime_path, try muslWrapper(arena, "node")));
+        try mounts.append(arena, newFileMount(runtime_path, musl_node));
     } else try mounts.append(arena, fileMount(runtime_path, bin));
     try mounts.append(arena, newFileMount(shim_path, node_shim));
     switch (x.js_runtime) {
@@ -419,8 +394,7 @@ pub fn appendJsRuntimeMounts(x: *Exec, num: u32, mounts: *std.ArrayList(Mount)) 
         .bun => {
             if (x.musl) {
                 try mounts.append(arena, fileMount(musl_dir ++ "/bun", bin));
-                const wrapper = try muslWrapper(arena, "bun");
-                try mounts.append(arena, newFileMount(bun_path, wrapper));
+                try mounts.append(arena, newFileMount(bun_path, musl_bun));
             } else try mounts.append(arena, fileMount(bun_path, bin));
             try mounts.append(arena, newFileMount(bin_dir ++ "/npx", npx_bun_shim));
         },

@@ -91,6 +91,9 @@ jobs:
       - name: Private by default
         run: .github/scripts/lint/needless-pub.sh
 
+      - name: Files, not strings
+        run: .github/scripts/lint/inline-files.sh
+
       - name: One log format
         run: .github/scripts/lint/log-format.sh
 

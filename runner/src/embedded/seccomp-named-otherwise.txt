@@ -1,0 +1,9 @@
+acct arch_prctl arm_fadvise64_64 arm_sync_file_range bpf breakpoint cacheflush chroot
+clock_settime clock_settime64 clone clone3 delete_module fanotify_init finit_module fsconfig
+fsmount fsopen fspick get_mempolicy init_module ioperm iopl kcmp lookup_dcookie
+lsm_get_self_attr lsm_list_modules lsm_set_self_attr mbind modify_ldt mount mount_setattr
+move_mount open_by_handle_at open_tree perf_event_open personality pidfd_getfd
+process_madvise process_vm_readv process_vm_writev ptrace quotactl quotactl_fd reboot
+riscv_flush_icache s390_pci_mmio_read s390_pci_mmio_write s390_runtime_instr set_mempolicy
+set_mempolicy_home_node set_tls setdomainname sethostname setns settimeofday socket stime
+swapcontext sync_file_range2 syslog umount umount2 unshare vhangup
