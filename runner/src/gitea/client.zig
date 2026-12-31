@@ -8,6 +8,7 @@
 //! call after `register` carries the runner's uuid and token as headers.
 const std = @import("std");
 const broker = @import("../github/broker.zig");
+const results = @import("../github/results.zig");
 const timefmt = @import("../timefmt.zig");
 const json_text = @import("../json_text.zig");
 const task_mod = @import("task.zig");
@@ -32,6 +33,17 @@ pub const Failure = struct {
     status: std.http.Status = .ok,
     code: []const u8 = "",
     message: []const u8 = "",
+
+    /// Whether the call that failed with `e` met an instance that is down, starting or busy: the
+    /// same call may pass later. A 5xx with a code of Connect's (`unknown`, `internal`) is not one:
+    /// Gitea refuses a registration token it does not know so.
+    pub fn outage(f: Failure, e: anyerror) bool {
+        if (e != error.Rejected) return results.transientError(e);
+        return switch (f.status) {
+            .request_timeout, .too_many_requests, .bad_gateway, .service_unavailable, .gateway_timeout => true,
+            else => f.status.class() == .server_error and f.code.len == 0,
+        };
+    }
 };
 
 /// Which instance software answers. They share the transport, the headers and the three calls here;
