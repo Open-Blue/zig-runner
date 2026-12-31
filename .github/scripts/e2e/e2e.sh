@@ -51,7 +51,7 @@ build() {
 }
 
 make_rootfs() {
-	local bin image prefix script conf cache=${E2E_ROOTFS_CACHE:-} recipe
+	local bin image digest pulled prefix script conf cache=${E2E_ROOTFS_CACHE:-} recipe
 	mkdir -p "$out"
 	echo $$ >"$out/rootfs.pid"
 	bin=$(realpath "${1:?}")
@@ -83,7 +83,9 @@ make_rootfs() {
 	echo "rootfs: apt held to IPv4, 5 retries, 20 s timeout (the build's own drop-in $conf)"
 	script="mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Retries \"5\";\\nAcquire::http::Timeout \"20\";\\n' >$conf && echo 'rootfs: apt held to IPv4, 5 retries, 20 s timeout' && $script && rm -f $conf"
 	echo "rootfs: provisioning in container $rootfs_container"
-	if docker run --name "$rootfs_container" "$image" sh -c "$script" &&
+	digest=${image#*@}
+	pulled=$(.github/scripts/e2e/pull-image.sh "$image" "mirror.gcr.io/library/ubuntu@$digest" "public.ecr.aws/docker/library/ubuntu@$digest") || pulled=$image
+	if docker run --name "$rootfs_container" "$pulled" sh -c "$script" &&
 		docker export "$rootfs_container" | sudo tar -x -C "$rootfs"; then
 		sudo touch "$rootfs/.zig-runner-provisioned"
 		if [[ -n $cache && ${E2E_ROOTFS_CACHE_SAVE:-} == 1 ]]; then
