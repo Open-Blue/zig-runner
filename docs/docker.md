@@ -33,7 +33,8 @@ If you ask for something that is missing, the command fails and names it:
 | `docker cp`, `top`, `stats`, `restart`, `pause` | | All of them |
 
 The runner reads the Dockerfile itself. It refuses `ONBUILD`, `COPY --parents`, `COPY --exclude`,
-`ADD` of a git repository or of an xz or bzip2 archive, and heredoc scripts that start with `#!`.
+`ADD` of a git repository or of an xz or bzip2 archive, and heredoc scripts that start with `#!`. As in
+Docker, `COPY --from` takes no variable: name a stage with `FROM` and copy from that.
 
 ## What is different
 
