@@ -7,20 +7,16 @@ tag=2.3.3
 commit=12731092979c6d07f42da27da673a9f6c7b13586
 dest=runner/vendor/zlib-ng
 files=(
-	adler32.c adler32_p.h arch/arm/acle_intrins.h arch/arm/adler32_neon.c arch/arm/arm_features.h
-	arch/arm/arm_functions.h arch/arm/chunkset_neon.c arch/arm/neon_intrins.h arch_functions.h
-	arch/generic/adler32_c.c arch/generic/adler32_fold_c.c arch/generic/chunk_128bit_perm_idx_lut.h
-	arch/generic/chunk_256bit_perm_idx_lut.h arch/generic/chunk_permute_table.h
-	arch/generic/compare256_p.h arch/generic/crc32_braid_c.c arch/generic/crc32_chorba_c.c
-	arch/generic/crc32_fold_c.c arch/generic/generic_functions.h arch/x86/adler32_avx2_p.h
-	arch/x86/adler32_avx512_p.h arch/x86/adler32_ssse3_p.h arch/x86/chorba_sse2.c
-	arch/x86/chunkset_sse2.c arch/x86/crc32_fold_pclmulqdq_tpl.h arch/x86/crc32_fold_vpclmulqdq_tpl.h
-	arch/x86/crc32_pclmulqdq_tpl.h arch/x86/x86_features.h arch/x86/x86_functions.h
-	arch/x86/x86_intrins.h chunkset_tpl.h compare256_rle.h cpu_features.h crc32_braid_comb.c
-	crc32_braid_comb_p.h crc32_braid_p.h crc32_braid_tbl.h crc32.c crc32.h deflate.h deflate_p.h
-	fallback_builtins.h functable.c functable.h inffast_tpl.h inffixed_tbl.h inflate.c inflate.h
-	inflate_p.h inftrees.c inftrees.h insert_string_tpl.h LICENSE.md match_tpl.h trees_emit.h trees.h
-	trees_tbl.h zbuild.h zendian.h zmemory.h zutil.c zutil.h zutil_p.h
+	adler32.c adler32_p.h arch/arm/adler32_neon.c arch/arm/arm_functions.h
+	arch/arm/chunkset_neon.c arch/arm/neon_intrins.h arch_functions.h arch/generic/adler32_c.c
+	arch/generic/adler32_fold_c.c arch/generic/chunk_128bit_perm_idx_lut.h
+	arch/generic/chunk_permute_table.h arch/generic/crc32_braid_c.c arch/generic/crc32_chorba_c.c
+	arch/generic/crc32_fold_c.c arch/generic/generic_functions.h arch/x86/chorba_sse2.c
+	arch/x86/chunkset_sse2.c arch/x86/x86_functions.h arch/x86/x86_intrins.h chunkset_tpl.h
+	crc32_braid_comb.c crc32_braid_comb_p.h crc32_braid_p.h crc32_braid_tbl.h crc32.c crc32.h
+	deflate.h fallback_builtins.h functable.c functable.h inffast_tpl.h inffixed_tbl.h inflate.c
+	inflate.h inflate_p.h inftrees.c inftrees.h LICENSE.md zbuild.h zendian.h zmemory.h zutil.c
+	zutil.h zutil_p.h
 )
 
 named=$(git ls-remote https://github.com/zlib-ng/zlib-ng "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n1 | cut -f1) || {
