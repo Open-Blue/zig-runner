@@ -1053,6 +1053,35 @@ test "libzstd takes a literal stream that is not used up, the Zig decoder does n
     try libzstdAgrees(&buf);
 }
 
+test "libzstd takes a frame over the window limit that it decodes in one pass, and the bytes agree" {
+    // A window of 4 MiB, a content size of 300, and one raw block.
+    const frame = "\x28\xb5\x2f\xfd\x40\x60\x2c\x00" ++ "\x61\x09\x00" ++ @as([300]u8, @splat('x'));
+    try std.testing.expectEqual(error.WindowTooLarge, (try zigReads(frame, zstd_window)).err.?);
+    try libzstdAgrees(frame);
+    var in: std.Io.Reader = .fixed(frame);
+    const c = try libzstd.Decompress.create(std.testing.allocator, &in);
+    defer c.destroy();
+    c.limitWindow(20);
+    const run, const len = zstdRead(&c.reader, &zstd_oracle_out);
+    try std.testing.expectEqual(.done, run);
+    try std.testing.expectEqual(300, len);
+}
+
+/// What the Zig decoder makes of `input`, its bytes in `zstd_ours_out`.
+fn zigReads(input: []const u8, window_limit: u64) !struct {
+    run: ZstdRun,
+    len: usize,
+    err: ?zstd.Error,
+    lenient: bool,
+} {
+    var in: std.Io.Reader = .fixed(input);
+    const z = try zstd.Decompress.create(budgeted(std.testing.allocator, zstd_heap), &in);
+    defer z.destroy();
+    z.window_limit = window_limit;
+    const run, const len = zstdRead(&z.reader, &zstd_ours_out);
+    return .{ .run = run, .len = len, .err = z.err, .lenient = run == .failed and libzstdLenient(z) };
+}
+
 fn libzstdAgrees(input: []const u8) !void {
     var in: std.Io.Reader = .fixed(input);
     const c = try libzstd.Decompress.create(std.testing.allocator, &in);
@@ -1060,26 +1089,25 @@ fn libzstdAgrees(input: []const u8) !void {
     c.limitWindow(20);
     const theirs, const theirs_len = zstdRead(&c.reader, &zstd_oracle_out);
 
-    const heap = budgeted(std.testing.allocator, zstd_heap);
-    var zin: std.Io.Reader = .fixed(input);
-    const z = try zstd.Decompress.create(heap, &zin);
-    defer z.destroy();
-    z.window_limit = zstd_window;
-    const mine, const mine_len = zstdRead(&z.reader, &zstd_ours_out);
+    var mine = try zigReads(input, zstd_window);
+    // libzstd decodes a frame it has whole, of a known size that fits the output, in one pass: with
+    // no window to hold, it does not check the limit.
+    if (theirs != .failed and mine.err != null and mine.err.? == error.WindowTooLarge)
+        mine = try zigReads(input, std.math.maxInt(u64));
 
     if (theirs == .failed) try std.testing.expect(c.err != null);
     var more: [64]u8 = undefined;
     if (c.reader.readSliceShort(&more)) |_| {} else |_| {}
 
-    if (mine == .failed and theirs != .failed and libzstdLenient(z)) return;
-    if (mine != theirs) {
+    if (theirs != .failed and mine.lenient) return;
+    if (mine.run != theirs) {
         std.debug.print("libzstd: {s} (libzstd: {s}, Zig: {?s}), {d} input bytes\n", .{
-            "the decoders end differently", @tagName(theirs), if (z.err) |e| @errorName(e) else null, input.len,
+            "the decoders end differently", @tagName(theirs), if (mine.err) |e| @errorName(e) else null, input.len,
         });
         if (c.err) |e| std.debug.print("  libzstd: {s}\n", .{e});
         return error.ZstdDisagreement;
     }
-    if (mine != .failed) try std.testing.expectEqualSlices(u8, zstd_ours_out[0..mine_len], zstd_oracle_out[0..theirs_len]);
+    if (mine.run != .failed) try std.testing.expectEqualSlices(u8, zstd_ours_out[0..mine.len], zstd_oracle_out[0..theirs_len]);
 }
 
 // --- zlib-ng ---
