@@ -28,6 +28,7 @@ const Store = @import("Store.zig");
 const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
 const net_client = @import("../net_client.zig");
+const http = @import("../github/http.zig");
 const registry = @import("oci/registry.zig");
 const Sha256 = @import("../sha256.zig").Sha256;
 const volumes = @import("volumes.zig");
@@ -538,7 +539,7 @@ const Planning = struct {
         return dockerfile.contextDigest(arena, p.context.?, sources);
     }
 
-    /// An `ADD`'s URL downloaded into the job's directory, whole, by the runner's own client.
+    /// An `ADD`'s URL downloaded into the job's directory by the runner's own client.
     fn fetch(i: *dockerfile.Context, arena: Allocator, url: []const u8) anyerror!dockerfile.Fetched {
         const p: *Planning = @fieldParentPtr("context_iface", i);
         if (!p.digests) return .{ .file = "", .digest = @splat('0') };
@@ -554,19 +555,56 @@ const Planning = struct {
             return e;
         };
         var why: net_client.Why = .{};
-        const res = net_client.fetch(arena, p.b.io, .{ .url = url, .max_response = max_add_bytes, .deny = addDeny(p.b.add_allow_private), .deny_via_proxy = p.b.add_via_proxy, .deny_ranges = deny_ranges, .why = &why }) catch |e| {
-            if (e == error.AddressRefused) i.fetch_why = try refusal(arena, why.text(), why.class, p.b.add_allow_private);
+        return download(arena, p.b.io, p.b.dir, .{
+            .url = url,
+            .max_response = max_add_bytes,
+            .total = http.request_deadline,
+            .deny = addDeny(p.b.add_allow_private),
+            .deny_via_proxy = p.b.add_via_proxy,
+            .deny_ranges = deny_ranges,
+            .why = &why,
+        }) catch |e| {
+            if (e == error.AddressRefused)
+                i.fetch_why = try refusal(arena, why.text(), why.class, p.b.add_allow_private);
             return e;
         };
-        if (res.status != .ok) return error.BadStatus;
-        var sum: [32]u8 = undefined;
-        Sha256.hash(res.body, &sum, .{});
-        const hex = std.fmt.bytesToHex(sum, .lower);
-        const file = try std.fmt.allocPrint(arena, "{s}/ADD-{s}", .{ p.b.dir, hex[0..32] });
-        try std.Io.Dir.cwd().writeFile(p.b.io, .{ .sub_path = file, .data = res.body });
-        return .{ .file = file, .digest = hex };
     }
 };
+
+/// `opts.url`'s answer written to `dir` as it arrives, then named by its content. No file is left
+/// when it fails.
+fn download(
+    arena: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    opts: net_client.Options,
+) !dockerfile.Fetched {
+    var s = try net_client.open(arena, io, opts);
+    defer s.close();
+    if (s.status != .ok) return error.BadStatus;
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    const id = std.fmt.bytesToHex(raw, .lower);
+    const part = try std.fmt.allocPrintSentinel(arena, "{s}/ADD-{s}.part", .{ dir, &id }, 0);
+    const cwd = std.Io.Dir.cwd();
+    const f = try cwd.createFile(io, part, .{ .exclusive = true });
+    errdefer _ = std.os.linux.unlink(part);
+    var h: Sha256 = .init(.{});
+    {
+        defer f.close(io);
+        var buf: [64 << 10]u8 = undefined;
+        while (true) {
+            const n = try s.read(&buf);
+            if (n == 0) break;
+            h.update(buf[0..n]);
+            try f.writeStreamingAll(io, buf[0..n]);
+        }
+    }
+    const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
+    const file = try std.fmt.allocPrint(arena, "{s}/ADD-{s}", .{ dir, hex[0..32] });
+    try cwd.rename(part, cwd, file, io);
+    return .{ .file = file, .digest = hex };
+}
 
 const stopped_why = "the build was stopped: the step that asked for it has ended";
 
@@ -689,7 +727,7 @@ test "an ADD never connects to the runner's subnet or the host's Docker bridges"
     try std.testing.expectEqualStrings("10.211.0.0/16,172.17.0.0/16", try ranges(a.allocator(), .default, ""));
 }
 
-/// The most an `ADD` of a URL downloads, held in memory whole.
+/// The most an `ADD` of a URL downloads.
 const max_add_bytes = 256 << 20;
 
 /// The Dockerfile of `bd` read from `context` and planned, with the base images from the native
@@ -1855,4 +1893,81 @@ test "on a root runner, a Docker action as the image's USER writes the workspace
 test "an ADD's URL is not fetched from loopback, link-local or, unless allowed, private addresses" {
     try std.testing.expectEqual(net_client.Deny.private, addDeny(false));
     try std.testing.expectEqual(net_client.Deny.local, addDeny(true));
+}
+
+const testserver = @import("../testing/github_testserver.zig");
+
+fn expectEmptyDir(dir: std.Io.Dir) !void {
+    var it = dir.iterate();
+    if (try it.next(std.testing.io)) |e| {
+        std.debug.print("left behind: {s}\n", .{e.name});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "an ADD's download goes to a file named by its content, in less memory than its size" {
+    var server: testserver.Server = undefined;
+    try server.start();
+    defer server.stop();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const memory = try std.testing.allocator.alloc(u8, 256 << 10);
+    defer std.testing.allocator.free(memory);
+    var fixed: std.heap.FixedBufferAllocator = .init(memory);
+    const arena = fixed.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var buf: [96]u8 = undefined;
+    const got = try download(arena, io, dir, .{
+        .url = server.url(&buf, "127.0.0.1", "/blob/8388608"),
+        .max_response = 8 << 20,
+    });
+
+    const data = try std.testing.allocator.alloc(u8, 8 << 20);
+    defer std.testing.allocator.free(data);
+    for (data, 0..) |*c, i| c.* = testserver.blobByte(i);
+    var sum: [32]u8 = undefined;
+    Sha256.hash(data, &sum, .{});
+    const hex = std.fmt.bytesToHex(sum, .lower);
+    try std.testing.expectEqualStrings(&hex, &got.digest);
+    const name = std.fs.path.basename(got.file);
+    try std.testing.expectEqualStrings("ADD-", name[0..4]);
+    try std.testing.expectEqualStrings(hex[0..32], name[4..]);
+    const kept = try tmp.dir.readFileAlloc(io, name, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expect(std.mem.eql(u8, data, kept));
+    try tmp.dir.deleteFile(io, name);
+    try expectEmptyDir(tmp.dir);
+}
+
+test "an ADD's download that is too large, refused, cut short or cancelled leaves no file" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: testserver.Server = undefined;
+    try server.start();
+    defer server.stop();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var buf: [96]u8 = undefined;
+    const large = server.url(&buf, "127.0.0.1", "/blob/8388608");
+    const over = download(arena, io, dir, .{ .url = large, .max_response = (8 << 20) - 1 });
+    try std.testing.expectError(error.BodyTooLarge, over);
+    try expectEmptyDir(tmp.dir);
+    const denied = download(arena, io, dir, .{ .url = large, .deny = .local });
+    try std.testing.expectError(error.AddressRefused, denied);
+    const refused = server.url(&buf, "127.0.0.1", "/unavailable/1");
+    try std.testing.expectError(error.BadStatus, download(arena, io, dir, .{ .url = refused }));
+    try expectEmptyDir(tmp.dir);
+
+    const stalled = server.url(&buf, "127.0.0.1", "/stalled");
+    const late = download(arena, io, dir, .{ .url = stalled, .total = .fromMilliseconds(300) });
+    try std.testing.expectError(error.Timeout, late);
+    try expectEmptyDir(tmp.dir);
+    var f = try io.concurrent(download, .{ arena, io, dir, net_client.Options{ .url = stalled } });
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expectError(error.Canceled, f.cancel(io));
+    try expectEmptyDir(tmp.dir);
 }
