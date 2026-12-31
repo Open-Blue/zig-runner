@@ -4359,8 +4359,6 @@ pub fn control(b: *Backend) job_steps.Control {
 fn abort(ptr: *anyopaque) bool {
     const b: *Backend = @ptrCast(@alignCast(ptr));
     if (builtin.is_test) if (b.test_exec) |f| return f.abort();
-    // A paused (frozen) job takes no signal until it is thawed: thawed first (`Gate.thaw`).
-    if (b.gate) |g| g.thaw();
     if (b.running.kill(b.io)) return true;
     if (!b.waiting.load(.acquire)) return false;
     b.stop_wait.store(true, .release);
@@ -4371,8 +4369,6 @@ fn abort(ptr: *anyopaque) bool {
 /// key's lock has nothing to warn, and stops as `abort` stops it.
 fn warn(ptr: *anyopaque, sig: std.os.linux.SIG) job_steps.Control.Warned {
     const b: *Backend = @ptrCast(@alignCast(ptr));
-    // Thawed before the first signal of the ladder, or its stages wait in a frozen cgroup.
-    if (b.gate) |g| g.thaw();
     if (b.running.warn(b.io, sig)) return .warned;
     return if (abort(ptr)) .ended else .nothing;
 }
@@ -5747,12 +5743,6 @@ fn limitCpu(b: *Backend, m: container_options.CpuMax, err_msg: *[]const u8) ![]c
 /// `--cpu-shares` of the job's own is written after, and wins over the level's `cpu.weight`.
 fn prioritize(b: *Backend, arena: Allocator, j: cgroup.Job, g: *admission.Gate) !void {
     const st = g.standing();
-    // Said where a pause can happen: the job's timeouts are not shortened by one.
-    if (g.pool.limits.priority.freeze) try b.notes.append(arena, try std.fmt.allocPrint(arena, "Native " ++
-        "steps: this pool may pause a job's steps for a higher job (at most {d} s at a time); a " ++
-        "pause extends the step's and the job's timeouts by the time paused.", .{
-        g.pool.limits.priority.freeze_max_ms / std.time.ms_per_s,
-    }));
     if (st.level == priority.normal) return;
     const protect: u64 = if (priority.protectsMemory(st.level)) @as(u64, st.est_mb) << 20 else 0;
     const done = j.limitPriority(arena, st.level, protect);
@@ -7002,36 +6992,6 @@ test "a cancel stops a native step, and every process it started, well inside th
     try std.testing.expect(!processRuns("613.70"));
 }
 
-test "root runner: a cancel of a job whose steps are frozen thaws them first, and ends promptly" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg = try testConfig(arena, &tmp);
-    const parent = try testCgroup(arena, &cfg);
-    defer parent.remove(arena);
-    var slots: [1]admission.Admission.Slot = undefined;
-    var pool: admission.Admission = .init(io, .{ .margin_percent = 0, .priority = .{ .freeze = true } }, &slots);
-    pool.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
-    var gate: admission.Gate = .{ .pool = &pool };
-    var gated = cfg;
-    gated.gate = &gate;
-    gate.leave(true);
-    gate.assigned(admission.jobKey("o/r", "ci.yml", "cancel while frozen"));
-    var s1 = testStep(ownSleeps(arena, "trap 'echo cleaned-up' INT\nsleep 613.80\necho not\"\"-this"));
-    s1.name = "frozen";
-    // Frozen, SIGINT would wait in the cgroup until the pause was over (90 s): thawed, it is heard.
-    const r = try runCancelled(arena, gated, testJob(&.{s1}), .{ .when = "613.80", .freeze = &gate });
-    errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
-    try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[0].outcome);
-    try expectLines(r.text, &.{"cleaned-up"});
-    // By the SIGINT: a step left frozen would still be at SIGTERM's time, and the log say so.
-    try std.testing.expect(std.mem.indexOf(u8, r.text, "SIGTERM sent") == null);
-    try std.testing.expect(!processRuns("613.80"));
-}
-
 test "root runner: a job's own --cpu-shares wins over the weight its priority gives it" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -7799,8 +7759,6 @@ const CancelPlan = struct {
     why: job_steps.Cancel.Why = .github,
     /// The job uses the layer store, shared with later jobs.
     step_cache: bool = false,
-    /// The job's steps are frozen, as the priority governor does it, just before the cancel.
-    freeze: ?*admission.Gate = null,
 };
 
 /// `job` on the native backend, cancelled as `plan` says; `took_ms` runs from the cancel to the
@@ -7835,13 +7793,6 @@ pub fn runCancelled(arena: Allocator, cfg: Config, job: job_mod.Job, plan: Cance
 fn cancelOnce(cancel: *job_steps.Cancel, plan: CancelPlan, at: *std.atomic.Value(i64)) void {
     const io = std.testing.io;
     waitForProcess(plan.when) catch return;
-    if (plan.freeze) |g| {
-        g.pool.mu.lockUncancelable(io);
-        const s = &g.pool.slots[g.slot];
-        s.paused = g.pool.setFrozen(s, true);
-        g.pool.mu.unlock(io);
-        io.sleep(.fromMilliseconds(300), .awake) catch return;
-    }
     at.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
     cancel.requestBecause(job_steps.deadlineNow(io) + plan.grace_ms, plan.why);
 }

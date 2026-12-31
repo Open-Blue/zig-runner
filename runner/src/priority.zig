@@ -4,9 +4,8 @@
 //! pool, though, jobs already handed out wait for room at the memory gate (`admission.zig`) and then
 //! share the machine, and both can follow a priority. This file holds what is decided without the
 //! machine: where a priority comes from (`Policy`, `fromEnv`), how a waiting job's priority grows
-//! with its wait so that a low one is never starved (`effective`, `starvationBoundMs`), what the
-//! cgroup controllers get for it (`cpuWeight`, `ioWeight`, `protectsMemory`), and which running job
-//! to pause under memory pressure and when to let it go (`govern`).
+//! with its wait so that a low one is never starved (`effective`, `starvationBoundMs`), and what the
+//! cgroup controllers get for it (`cpuWeight`, `ioWeight`, `protectsMemory`).
 //!
 //! A priority is a level, 0 to 9. `normal` (4) is what a job without any gets, so a pool that
 //! configures nothing behaves as before: equal levels keep the order they came in.
@@ -42,16 +41,6 @@ pub const Config = struct {
     /// Milliseconds a job waits at the gate for each level it rises by (`effective`). 0 turns
     /// aging off, and then only the level and the arrival order count: a low job can starve.
     age_step_ms: u32 = 60 * std.time.ms_per_s,
-    /// Pause low-priority native jobs while a higher one is held back by memory (`govern`).
-    freeze: bool = false,
-    /// PSI `some avg10`, in hundredths of a percent, from which a lower job is paused. The
-    /// gate's own `max_pressure` is the line for taking no new job; this is the second line.
-    freeze_pressure: u32 = 2000,
-    /// The longest one pause lasts, in ms: a paused job keeps its place and its memory, and its
-    /// connections' idle timeouts run on, so a pause is bounded, and the job is then not paused
-    /// again for as long (`govern`). Its step and job timeouts do not run on: they are extended by
-    /// the time paused (`admission.Gate.pausedMs`).
-    freeze_max_ms: u32 = 90 * std.time.ms_per_s,
 };
 
 /// The level a job's rank rises to after waiting `waited_ms`, from `base`: one level per
@@ -200,62 +189,6 @@ pub fn glob(pattern: []const u8, text: []const u8) bool {
     return p == pattern.len;
 }
 
-/// One job as the freeze governor sees it: running natively, in a cgroup it can pause.
-pub const Candidate = struct {
-    level: Level,
-    paused: bool,
-    /// For how long it has been paused, ms (0 when not).
-    paused_ms: i64 = 0,
-    /// It may not be paused again before this (awake clock, ms): after a pause reached its limit.
-    pause_ok_ms: i64 = std.math.minInt(i64),
-    /// What it holds, MB: of those equally low, the largest is paused first, for it frees most.
-    mb: u64 = 0,
-};
-
-pub const Action = union(enum) {
-    none,
-    /// Pause `candidates[i]`.
-    pause: usize,
-    /// Let `candidates[i]` go on; `expired` when it was cut short by `freeze_max_ms`.
-    resume_job: struct { i: usize, expired: bool },
-};
-
-/// What to do this second, one job at a time: nothing, pause one, or let one go on.
-///
-/// `top` is the highest level of a job that is not paused: running, or waiting at the gate for room
-/// (the one a pause is for). A job is paused only for a higher one: the lowest level below `top`,
-/// when `pressure` (PSI, hundredths of a percent) is at `Config.freeze_pressure` or more. Equal
-/// levels never pause each other, and the job at `top` is never paused, so there is always one
-/// running. A job is let go on when it has been paused `freeze_max_ms`, when no job above it is
-/// left to wait for, or when the pressure is below half the line (the same hysteresis as the
-/// gate's resume thresholds), the highest first.
-pub fn govern(cfg: Config, cands: []const Candidate, top: Level, pressure: u32, now_ms: i64) Action {
-    // Expiry first, whatever else: a pause is bounded.
-    for (cands, 0..) |c, i| {
-        if (c.paused and c.paused_ms >= cfg.freeze_max_ms) return .{ .resume_job = .{ .i = i, .expired = true } };
-    }
-    const calm = pressure < cfg.freeze_pressure / 2;
-    var best_resume: ?usize = null;
-    for (cands, 0..) |c, i| {
-        if (!c.paused) continue;
-        if (!(calm or c.level >= top)) continue;
-        if (best_resume == null or c.level > cands[best_resume.?].level) best_resume = i;
-    }
-    if (best_resume) |i| return .{ .resume_job = .{ .i = i, .expired = false } };
-    if (pressure < cfg.freeze_pressure) return .none;
-    var pick: ?usize = null;
-    for (cands, 0..) |c, i| {
-        if (c.paused or c.level >= top or now_ms < c.pause_ok_ms) continue;
-        if (pick == null) {
-            pick = i;
-            continue;
-        }
-        const p = cands[pick.?];
-        if (c.level < p.level or (c.level == p.level and c.mb > p.mb)) pick = i;
-    }
-    return if (pick) |i| .{ .pause = i } else .none;
-}
-
 test "levels: names and digits" {
     try std.testing.expectEqual(@as(?Level, 7), parseLevel("high"));
     try std.testing.expectEqual(@as(?Level, 1), parseLevel(" LOW "));
@@ -330,43 +263,4 @@ test "the policy file: first matching rule wins, comments, bad lines are refused
     try std.testing.expectError(error.BadLevel, Policy.parse(arena_state.allocator(), "urgent repo=a\n"));
     try std.testing.expectError(error.BadField, Policy.parse(arena_state.allocator(), "high team=a\n"));
     try std.testing.expectError(error.BadField, Policy.parse(arena_state.allocator(), "high repo\n"));
-}
-
-test "govern: pause the lowest job below the top under pressure, never the top or an equal" {
-    const cfg: Config = .{ .freeze = true, .freeze_pressure = 2000, .freeze_max_ms = 90_000 };
-    var c = [_]Candidate{
-        .{ .level = high, .paused = false, .mb = 500 },
-        .{ .level = low, .paused = false, .mb = 300 },
-        .{ .level = low, .paused = false, .mb = 900 },
-        .{ .level = normal, .paused = false, .mb = 2000 },
-    };
-    // Below the line: nothing.
-    try std.testing.expectEqual(Action.none, govern(cfg, &c, high, 1999, 0));
-    // At it: the lowest, and of two lows the larger.
-    try std.testing.expectEqual(Action{ .pause = 2 }, govern(cfg, &c, high, 2000, 0));
-    // Alone at the top, or all equal: nothing to pause.
-    try std.testing.expectEqual(Action.none, govern(cfg, c[0..1], high, 9000, 0));
-    var eq = [_]Candidate{ .{ .level = normal, .paused = false }, .{ .level = normal, .paused = false } };
-    try std.testing.expectEqual(Action.none, govern(cfg, &eq, normal, 9000, 0));
-}
-
-test "govern: resume when calm or when nothing above is left, and always within the bound" {
-    const cfg: Config = .{ .freeze = true, .freeze_pressure = 2000, .freeze_max_ms = 90_000 };
-    var c = [_]Candidate{
-        .{ .level = normal, .paused = true, .paused_ms = 5000 },
-        .{ .level = low, .paused = true, .paused_ms = 5000 },
-    };
-    // Still pressed, and a higher job above: both stay paused.
-    try std.testing.expectEqual(Action.none, govern(cfg, &c, high, 1500, 0));
-    // Hysteresis: only below half the line is calm. The higher of the two goes first.
-    try std.testing.expectEqual(Action{ .resume_job = .{ .i = 0, .expired = false } }, govern(cfg, &c, high, 999, 0));
-    // The job above is gone (top fell to its level): that one goes on, whatever the pressure.
-    try std.testing.expectEqual(Action{ .resume_job = .{ .i = 0, .expired = false } }, govern(cfg, &c, normal, 9000, 0));
-    // A pause is bounded, however pressed the machine.
-    c[1].paused_ms = 90_000;
-    try std.testing.expectEqual(Action{ .resume_job = .{ .i = 1, .expired = true } }, govern(cfg, &c, high, 9000, 0));
-    // After that it is not paused again at once.
-    var d = [_]Candidate{ .{ .level = high, .paused = false }, .{ .level = low, .paused = false, .pause_ok_ms = 100_000 } };
-    try std.testing.expectEqual(Action.none, govern(cfg, &d, high, 9000, 50_000));
-    try std.testing.expectEqual(Action{ .pause = 1 }, govern(cfg, &d, high, 9000, 100_000));
 }

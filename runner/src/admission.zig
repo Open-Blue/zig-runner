@@ -80,8 +80,8 @@ pub const Limits = struct {
     /// this is the low end, since the gate's floor (`min_available_mb`) is a margin too. Not on
     /// `native_per_job_mb`, which is the operator's number. 0 turns it off.
     margin_percent: u32 = 10,
-    /// Job priority (`priority.zig`): the order jobs waiting for room start in, and which are
-    /// paused under pressure. With every job at the default level, the arrival order.
+    /// Job priority (`priority.zig`): the order jobs waiting for room start in. With every job
+    /// at the default level, the arrival order.
     priority: priority.Config = .{},
 };
 
@@ -300,18 +300,6 @@ pub const Admission = struct {
         /// by `wait_seq`.
         level: priority.Level = priority.normal,
         queued_ms: i64 = 0,
-        /// The job's steps are paused (`Admission.govern`), since when, and not again before.
-        paused: bool = false,
-        /// The job is being signalled or is over (`Gate.thaw`, `nativeDone`): `govern` does not
-        /// pause it again, or the signal that follows the thaw would wait in a frozen cgroup.
-        ending: bool = false,
-        /// The last attempt to thaw it failed: it stays `paused`, and the next tick tries again.
-        thaw_failed: bool = false,
-        paused_since_ms: i64 = 0,
-        /// What earlier pauses of the job added up to (awake clock, ms), the one under way not in
-        /// it: a pause counts when it ends (`Admission.thaw`), `Gate.pausedMs` adds the current.
-        paused_total_ms: i64 = 0,
-        pause_ok_ms: i64 = std.math.minInt(i64),
         /// The job started although it did not fit beside the first in line, because it is
         /// expected to finish soon (`Admission.aheadOpen`, #415).
         ahead: bool = false,
@@ -1066,7 +1054,6 @@ pub const Admission = struct {
         const prev = a.keepCancel();
         defer _ = a.io.swapCancelProtection(prev);
         a.samplePeaks();
-        a.govern();
         a.syncProtection();
         a.persistNow(false);
     }
@@ -1082,119 +1069,6 @@ pub const Admission = struct {
                 a.growHigh(s, dir, mb);
             };
         }
-    }
-
-    /// Pauses and resumes native jobs by priority under memory pressure (`priority.govern`), at
-    /// most one a second. A job is paused by freezing its steps' cgroup (`setFrozen`): its
-    /// memory stays, and so does the job at the gate and its renewal (the runner is in no job's
-    /// cgroup), but it uses no CPU and takes no more memory until it goes on.
-    fn govern(a: *Admission) void {
-        const cfg = a.limits.priority;
-        if (!cfg.freeze) return;
-        a.mu.lockUncancelable(a.io);
-        defer a.mu.unlock(a.io);
-        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        // A thaw that failed is tried again; and a paused job that holds a lock another process
-        // waits for goes on (`holdsContendedLock`), so a job is never held up behind one paused.
-        for (a.slots) |*s| {
-            if (!s.running() or !s.paused) continue;
-            if (s.thaw_failed) {
-                _ = a.thaw(s, "retry");
-            } else if (s.cgroup() != null and a.holdsContendedLock(s)) {
-                if (a.thaw(s, "lock")) s.pause_ok_ms = now_ms + lock_pause_backoff_ms;
-            }
-        }
-        var cands: [64]priority.Candidate = undefined;
-        var idx: [64]usize = undefined;
-        var n: usize = 0;
-        var top: priority.Level = 0;
-        var any_paused = false;
-        for (a.slots, 0..) |s, i| {
-            if (!s.running()) continue;
-            if (!s.paused) top = @max(top, s.level);
-            if (!s.native or s.cgroup() == null or n == cands.len or s.ending) continue;
-            any_paused = any_paused or s.paused;
-            cands[n] = .{
-                .level = s.level,
-                .paused = s.paused,
-                .paused_ms = if (s.paused) now_ms - s.paused_since_ms else 0,
-                .pause_ok_ms = s.pause_ok_ms,
-                .mb = a.slotMb(s),
-            };
-            idx[n] = i;
-            n += 1;
-        }
-        // Nothing paused and nothing below the top: no reason to read the pressure.
-        if (!any_paused) {
-            var below = false;
-            for (cands[0..n]) |c| below = below or c.level < top;
-            if (!below) return;
-        }
-        const pressure = read(a.io, a.paths).pressure orelse 0;
-        switch (priority.govern(cfg, cands[0..n], top, pressure, now_ms)) {
-            .none => {},
-            .pause => |k| {
-                const s = &a.slots[idx[k]];
-                // Not one that holds a lock another process waits for: it would hold that one up.
-                if (a.holdsContendedLock(s)) {
-                    s.pause_ok_ms = now_ms + lock_pause_backoff_ms;
-                    return;
-                }
-                if (!a.setFrozen(s, true)) return;
-                s.paused = true;
-                s.paused_since_ms = now_ms;
-                logfmt.warn("job_paused", "job={f} level={d} top={d} pressure={d}", .{
-                    logfmt.q(s.name_buf[0..s.name_len]), s.level, top, pressure,
-                });
-            },
-            .resume_job => |r| {
-                const s = &a.slots[idx[r.i]];
-                // A thaw that fails leaves it paused, and is tried again at the next tick.
-                if (!a.thaw(s, if (r.expired) "expired" else "calm")) return;
-                if (r.expired) s.pause_ok_ms = now_ms + cfg.freeze_max_ms;
-            },
-        }
-    }
-
-    /// Thaws the job's steps (`setFrozen`) and marks the slot unpaused, with the lock held. A
-    /// thaw that fails is logged and leaves the slot paused with `thaw_failed`, which `govern`
-    /// retries at its next tick. True when the slot is not paused any more.
-    fn thaw(a: *Admission, s: *Slot, why: []const u8) bool {
-        if (!s.paused) return true;
-        if (!a.setFrozen(s, false)) {
-            if (!s.thaw_failed) logfmt.warn("job_thaw_failed", "job={f} level={d} why={s}", .{
-                logfmt.q(s.name_buf[0..s.name_len]), s.level, why,
-            });
-            s.thaw_failed = true;
-            return false;
-        }
-        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        logfmt.warn("job_resumed", "job={f} level={d} paused_ms={d} why={s}", .{
-            logfmt.q(s.name_buf[0..s.name_len]), s.level, now_ms - s.paused_since_ms, why,
-        });
-        s.paused_total_ms +|= @max(0, now_ms - s.paused_since_ms);
-        s.paused = false;
-        s.thaw_failed = false;
-        return true;
-    }
-
-    /// Whether a process of the job's steps holds a file lock (`flock`, `fcntl`: the step store's
-    /// key and volume locks, zig's cache locks, a package manager's) that another process waits for
-    /// (`/proc/locks`: a waiter is listed with `->` under the lock's number). Paused, it would
-    /// hold the waiter, which may be a higher job, up for as long as the pause (priority inversion):
-    /// so such a job is not paused, and a paused one that comes to hold such a lock is thawed.
-    /// A lock the kernel does not list (a pidfile, a lock a Docker pull takes by its own protocol)
-    /// is not seen; the pause is bounded by `freeze_max_ms` all the same.
-    fn holdsContendedLock(a: *Admission, s: *const Slot) bool {
-        const dir = s.cgroup() orelse return false;
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const steps = std.fmt.bufPrint(&path_buf, "{s}/steps", .{dir}) catch return false;
-        var procs_buf: [16384]u8 = undefined;
-        const procs = readIn(a.io, steps, "cgroup.procs", &procs_buf) catch
-            readIn(a.io, dir, "cgroup.procs", &procs_buf) catch return false;
-        var locks_buf: [65536]u8 = undefined;
-        const locks = std.Io.Dir.cwd().readFile(a.io, "/proc/locks", &locks_buf) catch return false;
-        return contendedLockHeld(locks, procs);
     }
 
     /// The jobs' parent's `memory.low`: the estimates of the running native jobs that are
@@ -1231,26 +1105,6 @@ pub const Admission = struct {
         @memcpy(a.protected_dir_buf[0..target.len], target);
         a.protected_dir_len = target.len;
         a.protected_mb = sum_mb;
-    }
-
-    /// `cgroup.freeze` of the job's steps (`<cgroup>/steps`, or the job's own where the kernel
-    /// lacks the split), and not of its services: a database or a cache a step talks to goes on
-    /// answering its health checks. The runner and its helpers are in no job's cgroup, so they keep
-    /// renewing the job with GitHub and streaming its log. Whether it was written.
-    pub fn setFrozen(a: *Admission, s: *const Slot, frozen: bool) bool {
-        const dir = s.cgroup() orelse return false;
-        const text = if (frozen) "1" else "0";
-        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const steps = std.fmt.bufPrint(&path_buf, "{s}/steps/cgroup.freeze", .{dir}) catch return false;
-        std.Io.Dir.cwd().writeFile(a.io, .{ .sub_path = steps, .data = text }) catch |e| switch (e) {
-            error.FileNotFound => {
-                const own = std.fmt.bufPrint(&path_buf, "{s}/cgroup.freeze", .{dir}) catch return false;
-                std.Io.Dir.cwd().writeFile(a.io, .{ .sub_path = own, .data = text }) catch return false;
-                return true;
-            },
-            else => return false,
-        };
-        return true;
     }
 
     /// A native job near its `memory.high` gets more of it while the host has the memory: the limit
@@ -1436,64 +1290,8 @@ pub const Admission = struct {
     }
 };
 
-/// How long a job that holds a contended lock is let alone for, ms, before `govern` looks at it again.
-const lock_pause_backoff_ms = 5 * std.time.ms_per_s;
-
-/// Whether one of `procs` (a `cgroup.procs`: one pid a line) holds a lock in `locks` (`/proc/locks`)
-/// that a waiter is listed under. A line is `<n>: <TYPE> <ADVISORY|MANDATORY> <READ|WRITE> <pid>
-/// <dev:inode> <start> <end>`; a waiter's is `<n>: -> <TYPE> ...`, with the number of the lock it waits for.
-fn contendedLockHeld(locks: []const u8, procs: []const u8) bool {
-    var held: [64]u64 = undefined;
-    var n_held: usize = 0;
-    var lines = std.mem.tokenizeScalar(u8, locks, '\n');
-    while (lines.next()) |line| {
-        var f = std.mem.tokenizeScalar(u8, line, ' ');
-        const id_text = f.next() orelse continue;
-        const id = std.fmt.parseInt(u64, std.mem.trimEnd(u8, id_text, ":"), 10) catch continue;
-        const kind = f.next() orelse continue;
-        if (std.mem.eql(u8, kind, "->")) continue;
-        _ = f.next(); // ADVISORY
-        _ = f.next(); // READ or WRITE
-        const pid = f.next() orelse continue;
-        var ps = std.mem.tokenizeScalar(u8, procs, '\n');
-        const mine = while (ps.next()) |p| {
-            if (std.mem.eql(u8, p, pid)) break true;
-        } else false;
-        if (mine and n_held < held.len) {
-            held[n_held] = id;
-            n_held += 1;
-        }
-    }
-    if (n_held == 0) return false;
-    lines = std.mem.tokenizeScalar(u8, locks, '\n');
-    while (lines.next()) |line| {
-        var f = std.mem.tokenizeScalar(u8, line, ' ');
-        const id_text = f.next() orelse continue;
-        const id = std.fmt.parseInt(u64, std.mem.trimEnd(u8, id_text, ":"), 10) catch continue;
-        if (!std.mem.eql(u8, f.next() orelse continue, "->")) continue;
-        if (std.mem.indexOfScalar(u64, held[0..n_held], id) != null) return true;
-    }
-    return false;
-}
-
 /// One runner's place at the gate. The runner is counted in `Admission.polling` from the check that
 /// lets it through until it leaves: when it takes a job, or its cycle ends.
-/// How long a job has been paused in all (ms, monotonic, only ever growing): what a timeout's
-/// deadline is moved by (`Gate.pausedMs`). A fake one is given in tests.
-pub const PauseClock = union(enum) {
-    /// A job's place at the gate: what it has been paused for.
-    gate: *Gate,
-    /// A total that something else keeps, in ms (the tests set it by hand).
-    counter: *const std.atomic.Value(i64),
-
-    pub fn total(c: PauseClock) i64 {
-        return switch (c) {
-            .gate => |g| g.pausedMs(),
-            .counter => |n| n.load(.acquire),
-        };
-    }
-};
-
 pub const Gate = struct {
     pool: *Admission,
     /// This runner's entry in `pool.slots`.
@@ -1779,25 +1577,6 @@ pub const Gate = struct {
         if (s.running()) s.level = @min(level, priority.max_level);
     }
 
-    /// How long the job's steps have been paused so far, in ms on the awake clock (monotonic):
-    /// every pause that ended, and the one under way. A step's and the job's timeouts are
-    /// extended by what this gained while they ran, so a pause never eats a `timeout-minutes`.
-    /// Pauses do not overlap (a slot is paused or not), so none is counted twice.
-    fn pausedMs(g: *Gate) i64 {
-        const a = g.pool;
-        a.mu.lockUncancelable(a.io);
-        defer a.mu.unlock(a.io);
-        const s = a.slots[g.slot];
-        if (!s.paused) return s.paused_total_ms;
-        const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        return s.paused_total_ms +| @max(0, now_ms - s.paused_since_ms);
-    }
-
-    /// `pausedMs` as a clock to hand to what enforces the timeouts.
-    pub fn pauseClock(g: *Gate) PauseClock {
-        return .{ .gate = g };
-    }
-
     /// The runner's job's priority, and its estimate in MB (0 when not known).
     pub fn standing(g: *Gate) struct { level: priority.Level, est_mb: u32 } {
         const a = g.pool;
@@ -1921,13 +1700,6 @@ pub const Gate = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const s = &a.slots[g.slot];
-        s.ending = true;
-        // Its processes are about to be removed with the cgroup, which a frozen one would hold up.
-        _ = a.thaw(s, "ended");
-        // A thaw that failed leaves it paused: what it was paused for still counts.
-        if (s.paused) s.paused_total_ms +|= @max(0, std.Io.Clock.awake.now(a.io).toMilliseconds() - s.paused_since_ms);
-        s.paused = false;
-        s.thaw_failed = false;
         if (s.cgroup()) |dir| {
             if (workingSetMb(a.io, dir)) |mb| s.peak_mb = @max(s.peak_mb, mb);
             var buf: [512]u8 = undefined;
@@ -1953,20 +1725,6 @@ pub const Gate = struct {
         a.slots[g.slot].replayed = true;
     }
 
-    /// The runner's job is to be signalled, or is over (cancel, timeout, shutdown, its end): its
-    /// steps must not be frozen then, or the signals wait in a frozen cgroup until `freeze_max_ms`
-    /// lets it go. A failed thaw is logged and the caller goes on: the kernel's `cgroup.kill`
-    /// ends a frozen cgroup anyway.
-    pub fn thaw(g: *Gate) void {
-        const a = g.pool;
-        a.mu.lockUncancelable(a.io);
-        defer a.mu.unlock(a.io);
-        // Ending first, under the lock `govern` takes: it cannot freeze the job again between the
-        // thaw and the signal that follows it.
-        a.slots[g.slot].ending = true;
-        _ = a.thaw(&a.slots[g.slot], "signal");
-    }
-
     /// The runner's job is over: its memory is no longer reserved. Without this a job reserved its
     /// memory for the whole `ramp_ms` however short it was, so a burst of short jobs went through
     /// at most (available - floor) / per-job every two minutes: 1.5 jobs a minute on razorbill.
@@ -1977,7 +1735,6 @@ pub const Gate = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         defer a.changed();
-        _ = a.thaw(&a.slots[g.slot], "ended");
         const s = a.slots[g.slot];
         a.slots[g.slot] = .{};
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
@@ -6293,192 +6050,6 @@ test "priority: with aging off the level alone decides, and a low job can be pas
     slots[0] = .{ .started_ms = 1, .waiting = true, .wait_seq = 1, .level = priority.low, .queued_ms = 0 };
     slots[1] = .{ .started_ms = 1, .waiting = true, .wait_seq = 2, .level = priority.normal, .queued_ms = 1 << 40 };
     try std.testing.expect(pool.head(1 << 41) == &slots[1]);
-}
-
-test "priority: under pressure the lower job's steps are frozen, and thawed when it passes; the higher job and the services are not" {
-    var slots: [3]Admission.Slot = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool = try burstPool(tmp.dir, &tmp.sub_path, &slots, 6500);
-    pool.limits.priority = .{ .freeze = true, .freeze_pressure = 2000 };
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const jobs = [_][]const u8{ "hi", "lo" };
-    for (jobs, 0..) |name, i| {
-        try tmp.dir.createDirPath(std.testing.io, name);
-        try tmp.dir.createDirPath(std.testing.io, try std.fmt.allocPrint(arena, "{s}/steps", .{name}));
-        const path = try std.fmt.bufPrint(&slots[i].cgroup_buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
-        slots[i].cgroup_len = path.len;
-        slots[i].started_ms = 1;
-        slots[i].native = true;
-        slots[i].level = if (i == 0) priority.high else priority.low;
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/steps/cgroup.freeze", .{name}), .data = "0" });
-    }
-    var path_buf: [256]u8 = undefined;
-    pool.paths.pressure = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/pressure", .{tmp.sub_path});
-    var out: [8]u8 = undefined;
-    // Calm: nothing happens.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pressure", .data = "some avg10=1.00 avg60=0.00 avg300=0.00 total=0\n" });
-    pool.govern();
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    // Pressed: the low job's steps freeze, the high job's do not.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pressure", .data = "some avg10=30.00 avg60=0.00 avg300=0.00 total=0\n" });
-    pool.govern();
-    try std.testing.expectEqualStrings("1", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "hi/steps/cgroup.freeze", &out));
-    try std.testing.expect(slots[1].paused and !slots[0].paused);
-    // Still pressed a little (above half the line): it stays frozen.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pressure", .data = "some avg10=15.00 avg60=0.00 avg300=0.00 total=0\n" });
-    pool.govern();
-    try std.testing.expect(slots[1].paused);
-    // Calm again: it goes on.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pressure", .data = "some avg10=2.00 avg60=0.00 avg300=0.00 total=0\n" });
-    pool.govern();
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    try std.testing.expect(!slots[1].paused);
-}
-
-/// Two jobs' steps as directories of `tmp`, frozen, the lower one paused in `slots`.
-fn frozenPair(tmp: *std.testing.TmpDir, slots: []Admission.Slot) !void {
-    for ([_][]const u8{ "hi", "lo" }, 0..) |name, i| {
-        try tmp.dir.createDirPath(std.testing.io, name);
-        var steps: [16]u8 = undefined;
-        try tmp.dir.createDirPath(std.testing.io, try std.fmt.bufPrint(&steps, "{s}/steps", .{name}));
-        const path = try std.fmt.bufPrint(&slots[i].cgroup_buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
-        slots[i].cgroup_len = path.len;
-        slots[i].started_ms = 1;
-        slots[i].native = true;
-        slots[i].level = if (i == 0) priority.high else priority.low;
-    }
-    slots[1].paused = true;
-    slots[1].paused_since_ms = 1;
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lo/steps/cgroup.freeze", .data = "1" });
-}
-
-test "priority: a cancel or shutdown thaws a frozen job before it signals it, and marks it unpaused" {
-    var slots: [2]Admission.Slot = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool: Admission = .init(std.testing.io, .{ .priority = .{ .freeze = true } }, &slots);
-    try frozenPair(&tmp, &slots);
-    var gate: Gate = .{ .pool = &pool, .slot = 1 };
-    gate.thaw();
-    var out: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    try std.testing.expect(!slots[1].paused);
-    // Not paused: nothing is written.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "lo/steps/cgroup.freeze", .data = "1" });
-    gate.thaw();
-    try std.testing.expectEqualStrings("1", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    // The job's end thaws too, so the removal of its cgroup is not held up by frozen processes.
-    slots[1].paused = true;
-    _ = gate.ended();
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-}
-
-test "priority: a job's paused time adds up over pauses, the one under way included, and stops growing when it is thawed" {
-    var slots: [2]Admission.Slot = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool: Admission = .init(std.testing.io, .{ .priority = .{ .freeze = true } }, &slots);
-    try frozenPair(&tmp, &slots);
-    var gate: Gate = .{ .pool = &pool, .slot = 1 };
-    const now = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
-    try std.testing.expectEqual(@as(i64, 0), slots[0].paused_total_ms);
-    // A pause under way counts as far as it has got.
-    slots[1].paused_since_ms = now - 5_000;
-    const during = gate.pausedMs();
-    try std.testing.expect(during >= 5_000 and during < 5_000 + 5_000);
-    // Thawed: what it came to is kept, and does not grow with the clock.
-    gate.thaw();
-    try std.testing.expect(!slots[1].paused);
-    const once = gate.pausedMs();
-    try std.testing.expect(once >= during and once < during + 5_000);
-    try std.testing.expectEqual(once, gate.pausedMs());
-    // A second pause adds to the first; the clock handed out reads the same total.
-    slots[1].paused = true;
-    slots[1].ending = false;
-    slots[1].paused_since_ms = now - 2_000;
-    try std.testing.expect(gate.pauseClock().total() >= once + 2_000);
-    _ = pool.thaw(&slots[1], "test");
-    try std.testing.expect(slots[1].paused_total_ms >= once + 2_000);
-    // A clock stepped back (or a bad stamp in the future) never takes time away.
-    slots[1].paused = true;
-    slots[1].paused_since_ms = now + 1_000_000;
-    const before = slots[1].paused_total_ms;
-    try std.testing.expectEqual(before, gate.pausedMs());
-    _ = pool.thaw(&slots[1], "test");
-    try std.testing.expectEqual(before, slots[1].paused_total_ms);
-}
-
-test "priority: a pause whose thaw failed at the job's end is still counted in what it was paused for" {
-    var slots: [1]Admission.Slot = .{.{}};
-    var pool: Admission = .init(std.testing.io, .{ .priority = .{ .freeze = true } }, &slots);
-    var gate: Gate = .{ .pool = &pool };
-    const now = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
-    // No cgroup to write to: the thaw fails.
-    slots[0].paused = true;
-    slots[0].paused_since_ms = now - 3_000;
-    gate.nativeDone();
-    try std.testing.expect(!slots[0].paused);
-    try std.testing.expect(gate.pausedMs() >= 3_000);
-}
-
-test "priority: govern does not pause a job that is being signalled or has ended" {
-    var slots: [2]Admission.Slot = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool: Admission = .init(std.testing.io, .{ .priority = .{ .freeze = true, .freeze_pressure = 2000 } }, &slots);
-    try frozenPair(&tmp, &slots);
-    var path_buf: [256]u8 = undefined;
-    pool.paths.pressure = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/pressure", .{tmp.sub_path});
-    // Pressed: the lower job is paused at a tick.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pressure", .data = "some avg10=30.00 avg60=0.00 avg300=0.00 total=0\n" });
-    var gate: Gate = .{ .pool = &pool, .slot = 1 };
-    gate.thaw();
-    try std.testing.expect(slots[1].ending and !slots[1].paused);
-    pool.govern();
-    try std.testing.expect(!slots[1].paused);
-    var out: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    // Control: the same tick pauses it when it is not ending.
-    slots[1].ending = false;
-    pool.govern();
-    try std.testing.expect(slots[1].paused);
-}
-
-test "priority: a thaw that fails keeps the job paused, and the next tick tries again" {
-    var slots: [2]Admission.Slot = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool: Admission = .init(std.testing.io, .{ .priority = .{ .freeze = true } }, &slots);
-    try frozenPair(&tmp, &slots);
-    var path_buf: [256]u8 = undefined;
-    pool.paths.pressure = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/pressure", .{tmp.sub_path});
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pressure", .data = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" });
-    // Its cgroup is gone for now: the thaw cannot be written.
-    try tmp.dir.rename("lo", tmp.dir, "away", std.testing.io);
-    pool.govern();
-    try std.testing.expect(slots[1].paused and slots[1].thaw_failed);
-    // Back: the next tick thaws it.
-    try tmp.dir.rename("away", tmp.dir, "lo", std.testing.io);
-    pool.govern();
-    var out: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("0", try tmp.dir.readFile(std.testing.io, "lo/steps/cgroup.freeze", &out));
-    try std.testing.expect(!slots[1].paused and !slots[1].thaw_failed);
-}
-
-test "priority: a job holding a lock another process waits for is not paused, and is thawed if it comes to hold one" {
-    const locks =
-        "1: FLOCK  ADVISORY  WRITE 111 08:01:131 0 EOF\n" ++
-        "2: POSIX  ADVISORY  READ  222 08:01:132 0 EOF\n" ++
-        "2: -> POSIX  ADVISORY  WRITE 333 08:01:132 0 EOF\n";
-    // 111 holds a lock nobody waits for; 222 holds one that 333 waits for.
-    try std.testing.expect(!contendedLockHeld(locks, "111\n"));
-    try std.testing.expect(contendedLockHeld(locks, "100\n222\n"));
-    try std.testing.expect(!contendedLockHeld(locks, "333\n"));
-    try std.testing.expect(!contendedLockHeld("", "222\n"));
 }
 
 /// A pool of two runners whose jobs share 2 GB, with its pre-warm in the last slot, running long
