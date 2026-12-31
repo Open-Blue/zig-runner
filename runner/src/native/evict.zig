@@ -1611,7 +1611,7 @@ test "native eviction: untrusted growth in named volumes leaves a repository's n
     // The repository's volume is the longest unused, by two days.
     for (&dirs, [_][]const u8{ "repo", "untrusted", "untrusted" }, [_][]const u8{ "data", "data", "other" }, [_]i64{ 5, 3, 2 }) |*d, scope, name, days| {
         var v = try volumes.openNamed(arena, testing.io, f.s.root, try volumes.namedKey(arena, "o/r", scope, name), null);
-        v.share();
+        try v.share();
         try f.fill(v.dir, 6000);
         try f.age(v.dir, days);
         d.* = v.dir;
@@ -1666,7 +1666,7 @@ test "native eviction: a job container's named volume goes as a cache volume doe
     const arena = f.arena();
     const key = try volumes.namedKey(arena, "o/r", "repo", "data");
     var v = try volumes.openNamed(arena, testing.io, f.s.root, key, null);
-    v.share();
+    try v.share();
     try f.fill(v.dir, 6000);
     try f.age(v.dir, 30);
     f.s.limits = .{ .volumes_max_bytes = 1, .min_free_pct = 0 };
@@ -1681,7 +1681,7 @@ test "native eviction: a job container's named volume goes as a cache volume doe
     var again = try volumes.openNamed(arena, testing.io, f.s.root, key, null);
     defer again.release(testing.io);
     try testing.expect(again.new);
-    again.share();
+    try again.share();
 }
 
 test "native eviction: the disk's floor spares what a job holds, not what was used a moment ago" {
