@@ -1757,7 +1757,7 @@ fn digestEntry(arena: Allocator, view: *View, e: layer_view.Entry, h: *KeyHasher
 
 /// `e`'s content as a field of `h`, read through `buf`.
 fn digestFile(io: std.Io, e: layer_view.Entry, h: *KeyHasher, buf: []u8) !void {
-    const f = try e.parent().openFile(io, e.name, .{});
+    const f = try e.open();
     defer f.close(io);
     const size = try f.length(io);
     h.int(size);
@@ -2085,7 +2085,7 @@ const Copier = struct {
     fn unpack(c: *Copier, e: layer_view.Entry, name: []const u8, dest: []const u8) !bool {
         const gpa = std.heap.smp_allocator;
         {
-            var f = try e.parent().openFile(c.io, e.name, .{});
+            var f = try e.open();
             defer f.close(c.io);
             var buf: [64 * 1024]u8 = undefined;
             var fr = f.reader(c.io, &buf);
@@ -2103,7 +2103,7 @@ const Copier = struct {
             return c.fail("ADD --chown or --chmod of {s}, an archive, is not native yet", .{name});
         var to = try c.placeDir(dest, null);
         defer to.close(c.io);
-        var f = try e.parent().openFile(c.io, e.name, .{});
+        var f = try e.open();
         defer f.close(c.io);
         var buf: [64 * 1024]u8 = undefined;
         var fr = f.reader(c.io, &buf);
@@ -2210,7 +2210,7 @@ const Copier = struct {
 
     fn copyOne(c: *Copier, e: layer_view.Entry, to: std.Io.Dir, to_name: []const u8) !void {
         const mode: u32 = c.op.chmod orelse e.mode;
-        try e.parent().copyFile(e.name, to, to_name, c.io, .{ .permissions = .fromMode(mode) });
+        try e.copy(c.io, to, to_name, mode);
         c.finish(to, to_name, mode, e);
     }
 
@@ -2335,7 +2335,7 @@ const Copier = struct {
     fn textOf(c: *Copier, view: *View, path: []const u8) ![]const u8 {
         const e = (try view.resolve(path, true)) orelse return "";
         if (e.kind != .file) return "";
-        return e.parent().readFileAlloc(c.io, e.name, c.arena, .limited(4 << 20));
+        return e.read(c.io, c.arena, .limited(4 << 20));
     }
 
     /// `name`'s line of /etc/passwd or /etc/group in the layers below, as `images.entryOf`.
@@ -3489,7 +3489,7 @@ fn expectFile(arena: Allocator, lowers: []const []const u8, path: []const u8, co
         std.debug.print("{s} is not in the image\n", .{path});
         return error.TestUnexpectedResult;
     };
-    const got = try e.parent().readFileAlloc(std.testing.io, e.name, arena, .limited(1 << 20));
+    const got = try e.read(std.testing.io, arena, .limited(1 << 20));
     try std.testing.expectEqualStrings(content, got);
 }
 

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const Store = @import("Store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -36,10 +37,39 @@ pub const Entry = struct {
     /// Where it is in the view: relative to the root, with no link in it ("" for the root).
     rel: []const u8 = "",
 
-    /// The directory the entry lives in, to open it by `name` (`std.Io.Dir.copyFile` and others).
-    pub fn parent(e: Entry) std.Io.Dir {
-        std.debug.assert(e.kind != .dir);
-        return .{ .handle = e.dirs[0] };
+    /// The file, opened only if it still is one: a process an earlier step left may have put a pipe
+    /// or a link in its place since it was looked up.
+    pub fn open(e: Entry) error{FileNotReadable}!std.Io.File {
+        std.debug.assert(e.kind == .file);
+        return Store.openPlainAt(e.dirs[0], e.name) orelse error.FileNotReadable;
+    }
+
+    pub fn read(e: Entry, io: std.Io, arena: Allocator, limit: std.Io.Limit) ![]u8 {
+        const f = try e.open();
+        defer f.close(io);
+        var r = f.reader(io, &.{});
+        return r.interface.allocRemaining(arena, limit) catch |err| switch (err) {
+            error.ReadFailed => r.err.?,
+            else => |known| known,
+        };
+    }
+
+    /// The file's content as `name` in `to`, in place of what is there.
+    pub fn copy(e: Entry, io: std.Io, to: std.Io.Dir, name: []const u8, mode: u32) !void {
+        const from = try e.open();
+        defer from.close(io);
+        var r = from.reader(io, &.{});
+        const as: std.Io.File.Permissions = .fromMode(mode);
+        var out = try to.createFileAtomic(io, name, .{ .permissions = as, .replace = true });
+        defer out.deinit(io);
+        var buf: [1024]u8 = undefined;
+        var w = out.file.writer(io, &buf);
+        _ = w.interface.sendFileAll(&r, .unlimited) catch |err| return switch (err) {
+            error.ReadFailed => r.err.?,
+            error.WriteFailed => w.err.?,
+        };
+        try w.flush();
+        try out.replace(io);
     }
 };
 
@@ -339,4 +369,58 @@ test "a view at a base in the layers: only what is under it, whichever layers ha
     try std.testing.expectEqualStrings("Dockerfile", names[0]);
     try std.testing.expect((try v.resolve("other", true)) == null);
     try std.testing.expect((try View.open(arena, io, &layers, "nowhere", "user.overlay.opaque")) == null);
+}
+
+/// Opens and closes the pipe `path` once ten seconds are over, so each open of it that waits ends.
+const OpenLimit = struct {
+    path: [*:0]const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    reached: std.atomic.Value(bool) = .init(false),
+
+    fn run(l: *OpenLimit) void {
+        var ticks: u32 = 0;
+        while (!l.done.load(.acquire)) : (ticks += 1) {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * std.time.ns_per_ms }, null);
+            if (ticks < 200) continue;
+            l.reached.store(true, .release);
+            const rc = linux.open(l.path, .{ .ACCMODE = .RDWR, .NONBLOCK = true }, 0);
+            if (std.math.cast(linux.fd_t, rc)) |fd| _ = linux.close(fd);
+        }
+    }
+};
+
+test "a pipe or a link put in a file's place after its lookup is neither waited for nor followed" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "kept", "pipe", "link" }) |f| try put(&tmp, f, "text");
+    try put(&tmp, "outside/f", "not the view's");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const v = (try View.open(arena, io, &.{root}, "", "user.overlay.opaque")).?;
+    defer v.close();
+    const kept = (try v.resolve("kept", true)).?;
+    const pipe = (try v.resolve("pipe", true)).?;
+    const link = (try v.resolve("link", true)).?;
+    for ([_][]const u8{ "pipe", "link" }) |f| try tmp.dir.deleteFile(io, f);
+    const at = try std.fmt.allocPrintSentinel(arena, "{s}/pipe", .{root}, 0);
+    const made = linux.mknod(at, linux.S.IFIFO | 0o644, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(made));
+    try tmp.dir.symLink(io, "outside/f", "link", .{});
+
+    var limit: OpenLimit = .{ .path = at };
+    const watch = try std.Thread.spawn(.{}, OpenLimit.run, .{&limit});
+    defer watch.join();
+    defer limit.done.store(true, .release);
+    try std.testing.expectEqualStrings("text", try kept.read(io, arena, .limited(16)));
+    try kept.copy(io, tmp.dir, "copied", 0o640);
+    const copied = try tmp.dir.readFileAlloc(io, "copied", arena, .limited(16));
+    try std.testing.expectEqualStrings("text", copied);
+    for ([_]Entry{ pipe, link }) |e| {
+        try std.testing.expectError(error.FileNotReadable, e.read(io, arena, .limited(16)));
+        try std.testing.expectError(error.FileNotReadable, e.copy(io, tmp.dir, "copied", 0o640));
+    }
+    try std.testing.expect(!limit.reached.load(.acquire));
 }

@@ -699,7 +699,7 @@ fn planBuild(b: *Backend, bd: Build, context: *layer_view.View, o: BuildOptions,
     if (o.dockerfile_text) |text| return planText(b, text, context, o, why);
     const df = (try context.resolve(bd.dockerfile, true)) orelse return error.NoDockerfile;
     if (df.kind != .file) return error.NoDockerfile;
-    const text = try df.parent().readFileAlloc(b.io, df.name, arena, .limited(max_dockerfile));
+    const text = try df.read(b.io, arena, .limited(max_dockerfile));
     try ignoreFiles(b, arena, bd, context, o.api == null);
     return planText(b, text, context, o, why);
 }
@@ -715,7 +715,7 @@ fn ignoreFiles(b: *Backend, arena: Allocator, bd: Build, context: *layer_view.Vi
     for ([_][]const u8{ specific, ".dockerignore" }) |name| {
         const e = (try context.resolve(name, true)) orelse continue;
         if (e.kind != .file) continue;
-        text = try e.parent().readFileAlloc(b.io, e.name, arena, .limited(max_dockerfile));
+        text = try e.read(b.io, arena, .limited(max_dockerfile));
         break;
     }
     const always: []const []const u8 = if (action_git and std.fs.path.isAbsolutePosix(bd.dir)) &.{".git"} else &.{};
@@ -796,7 +796,7 @@ pub fn buildReason(b: *Backend, bd: Build, label: []const u8) !?[]const u8 {
     const df = (try ctx.resolve(bd.dockerfile, true)) orelse
         return try std.fmt.allocPrint(arena, "{s} has no {s}", .{ label, bd.dockerfile });
     if (df.kind != .file) return try std.fmt.allocPrint(arena, "{s} has no {s}", .{ label, bd.dockerfile });
-    return buildReasonText(b, try df.parent().readFileAlloc(b.io, df.name, arena, .limited(max_dockerfile)), label);
+    return buildReasonText(b, try df.read(b.io, arena, .limited(max_dockerfile)), label);
 }
 
 /// `buildReason` for a Dockerfile whose text is all there is (a local action's, read from the

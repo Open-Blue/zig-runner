@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: "A job no longer hangs, past its timeout or cancel, on a pipe or a held output an earlier step left, and an exec that could not start no longer drops an earlier step's files."
+time: 2026-12-31T16:00:00-05:00
+custom:
+    PR: "1066"

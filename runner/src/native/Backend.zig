@@ -166,8 +166,8 @@ fetch_attempt_limit_ms: u64 = default_fetch_attempt_limit_ms,
 /// job's whole retry budget). Only the silence before the first output: the checkout's own quiet
 /// work after the fetch (`git checkout`, the `touch` of every file) is never cut.
 fetch_quiet_limit_ms: u64 = default_fetch_quiet_limit_ms,
-/// How many layers `runIn` has pushed, ever: a caller that drops the layer of its failed attempt
-/// drops one only when the attempt pushed one (`dropPushedSince`).
+/// How many layers `runIn` has pushed that `dropPushedSince` has not dropped: an exec that failed
+/// before it ran pushed none, and the top is then an earlier step's.
 layers_pushed: u64 = 0,
 /// The JavaScript runtime JavaScript actions run with (`Options.js_runtime`, `actions.preload`).
 js_runtime: config.JsRuntime = .bun,
@@ -2739,6 +2739,7 @@ pub fn execScript(
         const peak: ?cgroup.Peak = if (b.job_cgroup) |j| cgroup.Peak.open(j.stepsDir()) else null;
         defer if (peak) |p| p.close();
         const api_before = b.apiBeyond();
+        const pushed = b.layers_pushed;
         const ended = try b.execIn(
             &.{ "sh", "-c", script },
             try b.envStrings(if (hook) b.runner_env.items else b.env.items, extra.items),
@@ -2755,11 +2756,13 @@ pub fn execScript(
         // own end below (its secrets' files, its output, its peak) is done whole, and the job ends
         // with it after.
         const task_canceled = ended.killed and std.meta.isError(b.io.checkCancel());
-        const layer = b.layers.items[b.layers.items.len - 1].path;
+        // Of an exec that failed before it ran, an earlier step's, or none.
+        const layer = if (b.layers.getLastOrNull()) |top| top.path else "";
         // The helper removes it; when it was stopped before it could, the runner does, so no later
         // step's layers hold the secret. A mount's file (a runtime's shim) stays for the steps after.
         // Not from under a mounted sandbox: the empty file a stopped step left there holds nothing.
-        if (b.kept == null) for (files.items) |f| if (!f.keep) sandbox.unlinkIn(arena, layer, f.path);
+        if (b.kept == null and b.layers_pushed != pushed) for (files.items) |f|
+            if (!f.keep) sandbox.unlinkIn(arena, layer, f.path);
         // Every line is in: the pipe is closed only once every process of the step has ended.
         demux.flushPartial();
         try b.limitsReached(x, num);
@@ -3179,13 +3182,14 @@ fn seedBuiltin(b: *Backend, volume: sandbox.Spec.Bind, as_runner: bool) void {
     }) catch return;
     var out: Captured = .{ .arena = arena };
     const user: u32 = if (as_runner) runner_uid else 0;
+    const mark = b.layers_pushed;
     const ended = b.exec(script, &.{"PATH=" ++ image_path}, &.{}, user, user, out.output()) catch |e| {
         // It returns nothing: a cancel is re-armed for what runs next, and not said.
         if (e == error.Canceled) return b.io.recancel();
         logfmt.warn("zig_builtin_volume_not_filled", "err={t}", .{e});
         return;
     };
-    b.dropLastLayer();
+    b.dropPushedSince(mark);
     if (ended.failure.len > 0 or ended.code != 0)
         logfmt.warn("zig_builtin_volume_not_filled", "exit={d} failure={f} output={f}", .{ ended.code, logfmt.q(ended.failure), logfmt.q(out.tail()) });
 }
@@ -3216,13 +3220,14 @@ fn rollZigLocal(b: *Backend, dir: []const u8, as_runner: bool) void {
     const saved = b.binds;
     defer b.binds = saved;
     b.binds = b.withoutToolCache(saved);
+    const mark = b.layers_pushed;
     const ended = b.exec(script, &.{"PATH=" ++ image_path}, &.{}, 0, 0, out.output()) catch |e| {
         // It returns nothing: a cancel is re-armed for what runs next, and not said.
         if (e == error.Canceled) return b.io.recancel();
         logfmt.warn("zig_local_cache_not_rolled", "err={t}", .{e});
         return;
     };
-    b.dropLastLayer();
+    b.dropPushedSince(mark);
     if (ended.failure.len > 0 or ended.code != 0)
         logfmt.warn("zig_local_cache_not_rolled", "exit={d} failure={f} output={f}", .{ ended.code, logfmt.q(ended.failure), logfmt.q(out.tail()) });
 }
@@ -3832,8 +3837,9 @@ fn buildSeed(b: *Backend, s: volumes.Seed, as_runner: bool) error{Canceled}!?[]c
     }};
     var out: Captured = .{ .arena = arena };
     const env = [_][]const u8{ "PATH=" ++ image_path, "HOME=/root" };
+    const mark = b.layers_pushed;
     const ended = b.exec(script, &env, &files, 0, 0, out.output()) catch |e| return try whyOf(e);
-    defer b.dropLastLayer();
+    defer b.dropPushedSince(mark);
     if (ended.failure.len > 0) return ended.failure;
     if (ended.code != 0) return std.fmt.allocPrint(arena, "its build exited {d}: {s}", .{
         ended.code,
@@ -3846,12 +3852,6 @@ fn buildSeed(b: *Backend, s: volumes.Seed, as_runner: bool) error{Canceled}!?[]c
     const user: ?u32 = if (b.how.userns != .mapped) null else if (as_runner) runner_uid else 0;
     volumes.adoptSeed(arena, b.io, built, s, b.rootfs, user) catch |e| return try whyOf(e);
     return null;
-}
-
-/// The last exec's layer removed: it was not a step's (a seed's build, a roll).
-fn dropLastLayer(b: *Backend) void {
-    removeTree(b.arena, b.io, b.layers.items[b.layers.items.len - 1].path);
-    _ = b.layers.pop();
 }
 
 /// A step's mounts (`Exec.execScript`). A new file (a shim) is written into the step's layer.
@@ -4259,8 +4259,9 @@ fn tagsDigest(b: *Backend, url: []const u8, env: []const []const u8) !?[]const u
     try job_steps.shellQuote(&aw.writer, try std.fmt.allocPrint(b.arena, "{s}.git", .{url}));
     try aw.writer.writeAll(") && printf '%s' \"$tags\" | sha256sum");
     var out: Captured = .{ .arena = b.arena };
+    const mark = b.layers_pushed;
     const ended = try b.exec(aw.written(), env, &.{native_actions.git_config_file}, b.uid, b.gid, out.output());
-    defer b.dropLastLayer();
+    defer b.dropPushedSince(mark);
     if (ended.code != 0 or ended.failure.len > 0 or ended.killed) return null;
     const digest = std.mem.trim(u8, out.text.items, " \n");
     return if (digest.len == 0) null else digest;
@@ -4958,13 +4959,15 @@ const idmapped_trial = "mkdir /idmapped-trial && echo x > /idmapped-trial/f && "
 fn tryIdmappedUpper(b: *Backend) error{Canceled}!?[]const u8 {
     const arena = b.arena;
     var out: Captured = .{ .arena = arena };
+    const mark = b.layers_pushed;
+    defer b.dropPushedSince(mark);
     const ended = b.runIn(&.{ "sh", "-c", idmapped_trial }, &.{"PATH=/usr/bin:/bin"}, &.{}, 0, 0, out.output(), null, true, true, null, false) catch |e|
         return if (e == error.Canceled) error.Canceled else @errorName(e);
-    const top = b.layers.pop() orelse return "no layer was made";
-    defer removeTree(arena, b.io, top.path);
     if (ended.failure.len > 0) return ended.failure;
     if (ended.code != 0) return std.fmt.allocPrint(arena, "the trial step exited {d}: {s}", .{ ended.code, out.tailLines(4) }) catch "the trial step failed";
-    const p = std.fmt.allocPrintSentinel(arena, "{s}/idmapped-trial/f", .{top.path}, 0) catch return "out of memory";
+    const top = b.layers.items[b.layers.items.len - 1].path;
+    const p = std.fmt.allocPrintSentinel(arena, "{s}/idmapped-trial/f", .{top}, 0) catch
+        return "out of memory";
     var st: std.os.linux.Statx = undefined;
     if (std.os.linux.errno(std.os.linux.statx(std.os.linux.AT.FDCWD, p, std.os.linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS)
         return "the trial's file is missing";
@@ -5511,11 +5514,13 @@ fn dropTop(b: *Backend) void {
     Store.removeTree(b.arena, b.io, top.path);
 }
 
-/// `dropTop` for a failed attempt, only if it pushed a layer (`mark` is `layers_pushed` before it):
-/// an exec that failed before it ran (the stack's flattening, the job's network) pushed none, and
-/// the top is then an earlier step's, which must stay.
+/// `dropTop` for one exec, only if it pushed a layer (`mark` is `layers_pushed` before it): one
+/// that failed before it ran (the stack's flattening, the job's network) or ran in a kept sandbox
+/// pushed none, and the top is then an earlier step's, which must stay.
 pub fn dropPushedSince(b: *Backend, mark: u64) void {
-    if (b.layers_pushed != mark) b.dropTop();
+    if (b.layers_pushed == mark) return;
+    b.layers_pushed = mark;
+    b.dropTop();
 }
 
 /// The stack's top layer, a tree git fetched at a commit (an action's, `actions.fetch`), keyed by
@@ -6319,6 +6324,7 @@ fn seedVolume(b: *Backend, volume: sandbox.Spec.Bind) error{Canceled}!?[]const u
     var dog: SeedWatch = .{};
     var watch = b.io.concurrent(SeedWatch.run, .{ &dog, b, b.volume_seed_limit_ms }) catch
         return "cannot watch the filling's time on this machine";
+    const mark = b.layers_pushed;
     const ended = b.exec(b.test_volume_seed orelse w.written(), &.{"PATH=" ++ image_path}, &.{}, 0, 0, out.output()) catch |e| {
         dog.done.store(true, .release);
         watch.await(b.io);
@@ -6326,7 +6332,7 @@ fn seedVolume(b: *Backend, volume: sandbox.Spec.Bind) error{Canceled}!?[]const u
     };
     dog.done.store(true, .release);
     watch.await(b.io);
-    b.dropLastLayer();
+    b.dropPushedSince(mark);
     if (dog.fired.load(.acquire)) return std.fmt.allocPrint(arena, "stopped after {d} s{s}", .{
         b.volume_seed_limit_ms / 1000,
         if (b.cancel) |c| if (c.requested.load(.acquire)) " (the job was cancelled)" else "" else "",
@@ -6668,25 +6674,23 @@ const Provision = struct {
         b.workdir = "/";
         defer b.workdir = workdir;
         var out: Captured = .{ .arena = arena };
+        const mark = b.layers_pushed;
         const ended = try b.exec(p.script, p.env, &.{}, 0, 0, out.output());
-        const top = &b.layers.items[b.layers.items.len - 1];
-        const upper = top.path;
         // The step's layer is consumed; the job's other layers, if any, stay.
-        defer {
-            removeTree(arena, b.io, upper);
-            _ = b.layers.pop();
-        }
+        defer b.dropPushedSince(mark);
         if (ended.failure.len > 0 or ended.code != 0) {
             // Its last lines: apt's own last line ("dpkg returned an error code") says little.
             p.why = try std.fmt.allocPrint(arena, "{s}{s} (exit {d})", .{ ended.failure, out.tailLines(8), ended.code });
             return error.ProvisionFailed;
         }
+        const top = &b.layers.items[b.layers.items.len - 1];
         // The rootfs is a tree with the image's ids, and so must the layer be.
         b.canonicalize(top) catch |e| {
             p.why = "its layer could not be given the image's ids";
             return e;
         };
-        ImageStore.flatten(arena, b.io, p.img.rootfs, upper, try std.fmt.allocPrint(arena, "{s}/rootfs", .{dir})) catch |e| {
+        const rootfs = try std.fmt.allocPrint(arena, "{s}/rootfs", .{dir});
+        ImageStore.flatten(arena, b.io, p.img.rootfs, top.path, rootfs) catch |e| {
             p.why = try std.fmt.allocPrint(arena, "its layer could not be flattened: {s}", .{@errorName(e)});
             return e;
         };
@@ -18792,6 +18796,9 @@ test "fetch retry: a failed attempt that ran nothing leaves the job's earlier la
     try std.Io.Dir.cwd().createDirPath(io, attempt);
     try b.layers.append(arena, .{ .name = "attempt", .path = attempt });
     b.layers_pushed += 1;
+    // Dropped once: an exec that made another's layer and dropped it (`tryIdmappedUpper`), then
+    // failed, pushed none of its own.
+    b.dropPushedSince(mark2);
     b.dropPushedSince(mark2);
     try std.testing.expectEqual(@as(usize, 1), b.layers.items.len);
     try std.testing.expectEqualStrings("earlier", b.layers.items[0].name);
@@ -18816,4 +18823,163 @@ test "a job that cannot be native fails before any step, and Set up job says why
     try std.testing.expect(!none.succeeded);
     try std.testing.expect(std.mem.startsWith(u8, none.runner_error.?, "this job cannot run " ++
         "natively: this runner is not set to run jobs natively."));
+}
+
+test "an exec that could not start takes no earlier layer with it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const at = try std.fmt.allocPrint(arena, "{s}/earlier", .{cfg.store});
+    try std.Io.Dir.cwd().createDirPath(io, at);
+    const own: Layer = .{ .name = "L1", .path = at };
+    const stored: Layer = .{ .name = "l1", .path = at, .key = @splat(1) };
+    for ([_][]const Layer{ &.{own}, &.{stored}, &.{} }) |earlier| {
+        var b = try init(arena, io, std.testing.allocator, cfg);
+        defer b.deinit();
+        b.net_why = "the job's network could not be made";
+        try b.layers.appendSlice(arena, earlier);
+        const volume: sandbox.Spec.Bind = .{ .host = cfg.store, .at = "/v", .volume = true };
+        var image: Provision = .{ .b = &b, .img = undefined, .script = "true", .env = &.{} };
+        image.img.rootfs = cfg.rootfs;
+        const from: volumes.Seed = .{
+            .seed = .{ .version = "0.17.0", .sha256 = "00" },
+            .dir = cfg.store,
+            .cache = "root",
+        };
+        for (0..7) |which| {
+            switch (which) {
+                0 => try std.testing.expectEqual(null, try b.tagsDigest("file:///nowhere", &.{})),
+                1 => b.rollZigLocal(cfg.store, false),
+                2 => b.seedBuiltin(volume, false),
+                3 => try std.testing.expect(try b.seedVolume(volume) != null),
+                4 => try std.testing.expect(try b.tryIdmappedUpper() != null),
+                5 => try std.testing.expect(try b.buildSeed(from, false) != null),
+                else => try std.testing.expectError(
+                    error.ProvisionFailed,
+                    Provision.make(&image, cfg.store),
+                ),
+            }
+            try std.testing.expectEqual(earlier.len, b.layers.items.len);
+            try std.Io.Dir.cwd().access(io, at, .{});
+        }
+    }
+}
+
+test "root runner: a checkout's tags beside a process an earlier step left keep the job's files" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fetch = testStep("");
+    fetch.continue_on_error = .{ .lit = "true" };
+    fetch.action = .{ .checkout = &.{
+        .{ .name = "repository", .value = .{ .lit = "o/other" } },
+        .{ .name = "path", .value = .{ .lit = "other" } },
+        .{ .name = "ref", .value = .{ .lit = "0123456789012345678901234567890123456789" } },
+        .{ .name = "fetch-tags", .value = .{ .lit = "true" } },
+    } };
+    const text = try keptJob(arena, &tmp, &.{
+        testStep(leaves ++ "echo precious > $GITHUB_WORKSPACE/kept"),
+        fetch,
+        testStep(left_runs ++ "cat $GITHUB_WORKSPACE/kept"),
+    });
+    try expectLogged(text, &.{ "left=sleep 600", "] precious" });
+}
+
+/// Kills the helper of an exec that still runs after `ms`, so a test of one that hangs fails.
+const HelperLimit = struct {
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(l: *HelperLimit, b: *Backend, ms: u64) void {
+        for (0..ms / 50) |_| {
+            if (l.done.load(.acquire)) return;
+            b.io.sleep(.fromMilliseconds(50), .awake) catch return;
+        }
+        if (!l.done.load(.acquire)) _ = std.os.linux.kill(b.running.pid, .KILL);
+    }
+};
+
+test "a pipe a step left where the runner reads or writes a file does not hold the next exec up" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    var b = try init(arena, io, std.testing.allocator, cfg);
+    defer b.deinit();
+    const path: []const []const u8 = &.{"PATH=/usr/bin:/bin"};
+    var made: Captured = .{ .arena = arena };
+    const pipes = "rm /etc/passwd; mkfifo /etc/passwd /etc/left";
+    const left = try b.exec(pipes, path, &.{}, 0, 0, made.output());
+    try std.testing.expectEqual(@as(i32, 0), left.code);
+    const file: sandbox.Spec.File = .{ .path = "/etc/left", .contents = "x", .keep = true };
+    var secret = file;
+    secret.keep = false;
+    for ([_][]const sandbox.Spec.File{ &.{}, &.{file}, &.{secret} }) |files| {
+        var out: Captured = .{ .arena = arena };
+        var limit: HelperLimit = .{};
+        var watch = try io.concurrent(HelperLimit.run, .{ &limit, &b, 15_000 });
+        const ended = try b.exec("echo home=$HOME", path, files, 0, 0, out.output());
+        limit.done.store(true, .release);
+        watch.await(io);
+        if (files.len == 0) {
+            try std.testing.expectEqualStrings("", ended.failure);
+            try std.testing.expectEqualStrings("home=/\n", out.text.items);
+            continue;
+        }
+        try expectLogged(ended.failure, &.{"/etc/left is not a regular file"});
+    }
+}
+
+test "root runner: the runner writes no file of its own to a pipe an earlier step's process reads" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fetch = testStep("");
+    fetch.continue_on_error = .{ .lit = "true" };
+    fetch.action = .{ .checkout = &.{
+        .{ .name = "repository", .value = .{ .lit = "o/other" } },
+        .{ .name = "path", .value = .{ .lit = "other" } },
+    } };
+    const at = native_actions.git_config_path;
+    const text = try keptJob(arena, &tmp, &.{
+        testStep(wait_until ++ "mkfifo " ++ at ++ "; exec 7<>" ++ at ++ "\n" ++
+            "sleep 600 >/dev/null 2>&1 &\necho $! > /tmp/left\n" ++
+            "wait_until '[ -e /proc/$(cat /tmp/left)/fd/7 ]'"),
+        fetch,
+        testStep(left_runs),
+    });
+    try expectLogged(text, &.{ "left=sleep 600", at ++ " is not a regular file" });
+}
+
+test "root runner: a cancelled step whose output an earlier step's process holds still ends" {
+    try requireRoot();
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    // It lets go by itself after a minute, so without the limit the step ends then.
+    const holds = wait_until ++ "(wait_until '[ -s /tmp/pid ]'\n" ++
+        "exec 7>/proc/$(cat /tmp/pid)/fd/1; echo > /tmp/held; exec sleep 60) >/dev/null 2>&1 &\n";
+    const held = wait_until ++ "echo $$ > /tmp/new; mv /tmp/new /tmp/pid\n" ++
+        "wait_until '[ -e /tmp/held ]'; echo is\"\"-held; sleep 613.96";
+    const job = testJob(&.{ testStep(holds), testStep(ownSleeps(arena, held)) });
+    const r = try runCancelled(arena, cfg, job, .{ .when = "613.96", .grace_ms = 2_000 });
+    errdefer std.debug.print("took {d} ms:\n{s}\n", .{ r.took_ms, r.text });
+    try std.testing.expectEqual(job_steps.Outcome.cancelled, r.res.steps[1].outcome);
+    try expectLines(r.text, &.{"] is-held"});
+    try std.testing.expect(r.took_ms < 30_000);
 }
