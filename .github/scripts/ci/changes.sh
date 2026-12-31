@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# changes.sh BASE [HEAD]: whether a change touches anything but docs and comments (CONTRIBUTING.md, "How CI is organised").
+# changes.sh BASE [HEAD]: whether a change touches code, and native code (CONTRIBUTING.md, "How CI is organised").
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
 result() {
 	echo "code=$1"
-	if [[ -n ${GITHUB_OUTPUT:-} ]]; then echo "code=$1" >>"$GITHUB_OUTPUT"; fi
+	if [[ -n ${GITHUB_OUTPUT:-} ]]; then printf 'code=%s\nnative=%s\n' "$1" "${2:-$1}" >>"$GITHUB_OUTPUT"; fi
 	exit 0
 }
 
@@ -26,12 +26,16 @@ fi
 	echo "changes: no file changed: run everything" >&2
 	result true
 }
+code=false
 while IFS= read -r -d '' path; do
+	if [[ $code == true && $path != runner/src/native/* ]]; then continue; fi
 	if [[ $path == docs/*.md || $path == .changes/* || $path == *.md && $path != */* ]]; then continue; fi
 	if ! .github/scripts/ci/comment-only.py "$base" "$head" "$path"; then
 		echo "changes: $path is code" >&2
-		result true
+		code=true
+		if [[ $path == runner/src/native/* ]]; then result true; fi
 	fi
 done <"$list"
+if [[ $code == true ]]; then result true false; fi
 echo "changes: docs and comments only" >&2
 result false

@@ -211,12 +211,12 @@ A step in a workflow is mostly one script in `.github/scripts/`, so you can run 
 | Workflow | When | What it checks |
 |---|---|---|
 | `lint` | pull requests, queue, `main` | Formatting, linters, the changelog |
-| `test` | pull requests, queue, `main` | The tests on x86_64 and arm64, and under ThreadSanitizer; as root in the queue |
+| `test` | pull requests, queue | The tests on x86_64 and arm64, and under ThreadSanitizer; as root in the queue, and on pull requests that change `runner/src/native/` |
 | `e2e` | queue | The built runner against GitHub, Gitea and Forgejo |
 | `release` | pull requests, queue, tags | The binaries and the image; a tag publishes them |
 | `security`, `codeql` | pull requests, weekly | Secrets, dependencies and known mistakes |
 | `store model` | changes to the layer store, weekly | The store's locking, with SPIN |
-| `analysis` | nightly; shorter on pull requests that change the code | Fuzzing, Valgrind, races, stress |
+| `analysis` | nightly; shorter and without stress on pull requests that change the code | Fuzzing, Valgrind, races, stress |
 | `compare` | weekly | Our answers against other implementations' |
 
 The slowest jobs run only in the merge queue, so a green pull request can still fail there. A change

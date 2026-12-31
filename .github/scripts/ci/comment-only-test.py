@@ -61,6 +61,13 @@ def code(base, head):
     return run.stdout.strip() != "code=false"
 
 
+def native(base, head):
+    with tempfile.NamedTemporaryFile("r") as out:
+        env = {**os.environ, "GITHUB_OUTPUT": out.name}
+        subprocess.run([".github/scripts/ci/changes.sh", base, head], check=True, capture_output=True, env=env)
+        return out.read().split("native=")[1].strip()
+
+
 failed = 0
 os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"  # not this machine's git settings (signed commits, hooks)
 with tempfile.TemporaryDirectory() as repo:
@@ -76,6 +83,20 @@ with tempfile.TemporaryDirectory() as repo:
     mode = commit("a.sh", "# why\necho\n"), commit("a.sh", "echo\n", 0o700)
     results.append((("a.sh", "a changed mode", "", False), not code(*mode)))
     same = commit("a.sh", "echo\n")
+    for path, text, want in (
+        ("runner/src/native/a.zig", "const a = 1;\n", "true"),
+        ("runner/src/a.zig", "const a = 1;\n", "false"),
+        ("docs/a.md", "a\n", "false"),
+    ):
+        git("checkout", "-q", same)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        git("add", path)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "t")
+        results.append(((path, "native code", "", want), native(same, "HEAD")))
+    git("checkout", "-q", same)
+    results.append((("(nothing)", "native, no file changed", "", "true"), native(same, same)))
     results.append((("(nothing)", "no file changed", "", False), not code(same, same)))
     for (path, before, after, want), got in results:
         if got != want:
