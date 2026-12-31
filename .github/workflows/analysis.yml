@@ -20,7 +20,6 @@ on:
       - .github/scripts/ci/changed-tests.sh
       - .github/valgrind.supp
       - .github/scripts/test/zig-race-tests.sh
-      - .github/scripts/test/zig-stress.sh
       - .github/scripts/test/store-crash.sh
       - runner/src/**
       - runner/build.zig
@@ -397,14 +396,14 @@ jobs:
 
   stress:
     name: Stress (${{ matrix.arch == 'arm64' && 'arm64, ' || '' }}${{ matrix.part }}/4)
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1, 2, 3, 4]') }}
-        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["x86_64"]' || '["x86_64", "arm64"]') }}
+        part: [1, 2, 3, 4]
+        arch: [x86_64, arm64]
     permissions:
       contents: read # to check out the code
     steps:
@@ -421,9 +420,7 @@ jobs:
           stress-ng --version
 
       - name: Tests under load
-        env:
-          ROUNDS: ${{ github.event_name == 'pull_request' && '5' || '25' }}
-        run: .github/scripts/test/zig-stress.sh "$ROUNDS" "$RUNNER_TEMP/stress"
+        run: .github/scripts/test/zig-stress.sh 25 "$RUNNER_TEMP/stress"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -434,7 +431,7 @@ jobs:
 
   store-stress:
     name: Store stress (${{ matrix.arch }})
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -461,7 +458,7 @@ jobs:
         env:
           ZIG_RUNNER_REQUIRE_NATIVE: "1"
           ZIG_TEST_FILTER: native store under load
-          ZIG_TEST_STORE_STRESS_SECONDS: ${{ github.event_name == 'pull_request' && '90' || '600' }}
+          ZIG_TEST_STORE_STRESS_SECONDS: "600"
           ZIG_TEST_STORE_STRESS_PROCS: "8"
         run: |
           ../.github/scripts/setup/allow-userns.sh
