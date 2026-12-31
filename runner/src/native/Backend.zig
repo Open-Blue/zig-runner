@@ -6058,14 +6058,15 @@ fn containerVolumes(b: *Backend, ev: *Evaluator, err_msg: *[]const u8) !void {
             .make = true,
         };
         if (vol.new) {
-            if (try b.seedVolume(bind)) |failure| {
-                vol.discard(b.io);
+            errdefer vol.discard(b.io);
+            const unfilled: ?[]const u8 = try b.seedVolume(bind) orelse
+                if (vol.share()) null else |_| "it could not be written to the disk";
+            if (unfilled) |failure| {
                 b.job_fault = true;
                 err_msg.* = try std.fmt.allocPrint(arena, "could not fill the new volume `{s}` " ++
                     "from the image's {s}: {s}", .{ name, v.target, failure });
                 return error.BaseContainerFailed;
             }
-            vol.share();
             new += 1;
         }
         try b.cache_plan.held.append(arena, vol);

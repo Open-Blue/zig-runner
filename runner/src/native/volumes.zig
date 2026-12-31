@@ -107,6 +107,23 @@ pub const Options = struct {
     }
 };
 
+/// What the lock file of a named volume holds while a job fills it: found by an open that holds the
+/// lock alone, the job never finished. A volume with an empty lock file is whole.
+const filling_mark = "filling";
+
+fn setFilling(lock: std.Io.File, on: bool) bool {
+    const done = if (on)
+        linux.pwrite(lock.handle, filling_mark, filling_mark.len, 0) == filling_mark.len
+    else
+        linux.errno(linux.ftruncate(lock.handle, 0)) == .SUCCESS;
+    return done and linux.errno(linux.fsync(lock.handle)) == .SUCCESS;
+}
+
+fn isFilling(lock: std.Io.File) bool {
+    var buf: [1]u8 = undefined;
+    return linux.pread(lock.handle, &buf, buf.len, 0) == buf.len;
+}
+
 const lock_sh: i32 = 1;
 const lock_ex: i32 = 2;
 const lock_nb: i32 = 4;
@@ -131,9 +148,11 @@ pub const Volume = struct {
     /// (`tool_trees.leftBy`): what a verdict of the tool cache's trees is of.
     left: ?tool_trees.Left = null,
 
-    /// A new named volume, seeded, given to the jobs that wait for it: its lock taken shared.
-    pub fn share(v: *Volume) void {
+    /// A new named volume, seeded, given to the jobs that wait for it: its lock taken shared. On
+    /// the disk first, as the next open after a crash takes it for whole.
+    pub fn share(v: *Volume) error{Sync}!void {
         std.debug.assert(v.new);
+        if (linux.errno(linux.syncfs(v.lock.handle)) != .SUCCESS or !setFilling(v.lock, false)) return error.Sync;
         _ = linux.flock(v.lock.handle, lock_sh);
         v.new = false;
     }
@@ -555,6 +574,21 @@ pub fn openNamedWaiting(
             continue;
         }
         _ = linux.utimensat(f.handle, null, null, 0);
+        if (isFilling(f)) {
+            if (alone) {
+                // The job that filled it was killed, or the machine went down.
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                std.Io.Dir.cwd().deleteTree(io, dir) catch return error.VolumeNotMade;
+            } else {
+                // It was killed just now: the next turn has the lock alone, unless another took it.
+                f.close(io);
+                continue;
+            }
+        }
+        // Before the directory, so a crash leaves no half-filled volume without it.
+        const there = if (std.Io.Dir.cwd().access(io, dir, .{})) true else |e| e != error.FileNotFound;
+        if (alone and !there and !setFilling(f, true)) return error.VolumeNotMade;
         const made = switch (linux.errno(linux.mkdir(dir_z, 0o755))) {
             .SUCCESS => true,
             .EXIST => false,
@@ -1594,7 +1628,7 @@ test "native named volumes: kept between opens, new only the first time, apart b
     try std.testing.expect(first.new);
     try std.testing.expect(std.mem.endsWith(u8, first.dir, "/volumes/o/r/repo/named/data"));
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/f", .{first.dir}), .data = "kept" });
-    first.share();
+    try first.share();
     first.release(io);
     // The next job finds it as the last left it, and seeds nothing.
     const again = try openNamed(arena, io, store, key, null);
@@ -1611,7 +1645,7 @@ test "native named volumes: kept between opens, new only the first time, apart b
         try std.testing.expect(v.new);
         try std.testing.expect(!std.mem.eql(u8, v.dir, again.dir));
         try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/f", .{v.dir}), .{}));
-        v.share();
+        try v.share();
     }
     // A name is a directory of its own, whatever Docker lets it hold, and never a cache's.
     const odd = try namedKey(arena, "o/r", "repo", "x.lock");
@@ -1619,7 +1653,7 @@ test "native named volumes: kept between opens, new only the first time, apart b
     var v = try openNamed(arena, io, store, odd, null);
     defer v.release(io);
     try std.testing.expect(std.mem.endsWith(u8, v.dir, "/named/x.lock~"));
-    v.share();
+    try v.share();
     try std.testing.expectError(error.NoRepository, namedKey(arena, "", "repo", "data"));
 }
 
@@ -1663,7 +1697,7 @@ test "native named volumes: jobs use one at once, waiting only while a new one i
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/seeded", .{seeding.dir}), .data = "" });
-    seeding.share();
+    try seeding.share();
     t.join();
     const second = opener.out orelse return error.TestUnexpectedResult;
     defer second.release(io);
@@ -1684,7 +1718,42 @@ test "native named volumes: jobs use one at once, waiting only while a new one i
     var retry = try openNamed(arena, io, store, fresh_key, null);
     defer retry.release(io);
     try std.testing.expect(retry.new);
-    retry.share();
+    try retry.share();
+}
+
+test "native named volumes: one whose filling was cut off is made again, and one from before the mark is kept" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const cwd = std.Io.Dir.cwd();
+    const key = try namedKey(arena, "o/r", "repo", "data");
+    const cut = try openNamed(arena, io, store, key, null);
+    const half = try std.fmt.allocPrint(arena, "{s}/half", .{cut.dir});
+    try cwd.writeFile(io, .{ .sub_path = half, .data = "" });
+    // The runner is killed: its locks go, and nothing else is done.
+    cut.lock.close(io);
+    var again = try openNamed(arena, io, store, key, null);
+    try std.testing.expect(again.new);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, half, .{}));
+    try cwd.writeFile(io, .{ .sub_path = half, .data = "whole" });
+    try again.share();
+    again.release(io);
+    const whole = try openNamed(arena, io, store, key, null);
+    defer whole.release(io);
+    try std.testing.expect(!whole.new);
+    try cwd.access(io, half, .{});
+
+    const old = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/named/old", .{store});
+    try cwd.createDirPath(io, old);
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}/mine", .{old}), .data = "" });
+    const kept = try openNamed(arena, io, store, try namedKey(arena, "o/r", "repo", "old"), null);
+    defer kept.release(io);
+    try std.testing.expect(!kept.new);
+    try cwd.access(io, try std.fmt.allocPrint(arena, "{s}/mine", .{old}), .{});
 }
 
 test "native named volumes: an open waits for another job's filling only so long, and not past a cancel" {
