@@ -27,6 +27,7 @@
 //! every container still running is killed, and waited for, before the job's teardown goes on.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 
 const Allocator = std.mem.Allocator;
@@ -267,6 +268,8 @@ pub const Container = struct {
     /// A start is under way (`Table.beginStart`): another is refused, and its state is not yet
     /// `running`.
     starting: bool = false,
+    /// How many starts it has had (`beginStart`), which tells one from the next.
+    start: u32 = 0,
     /// It has ended and will run again after a pause (`Table.again`). It is `running` to everyone
     /// but who would signal it or exec in it, as in Docker.
     restarting: bool = false,
@@ -360,6 +363,9 @@ pub const Table = struct {
     /// The hosts file every container has, once one has started (`hostsFile`).
     names: ?container_names.Names = null,
     events: api_events.Log = .{},
+    /// A test's: called once a forced remove saw the container ended, before it looks again.
+    test_killed: if (builtin.is_test) ?*const fn (*Table, *Container) void else void =
+        if (builtin.is_test) null else {},
 
     pub fn init(gpa: Allocator, io: std.Io, scratch: []const u8) Table {
         var t: Table = .{ .gpa = gpa, .io = io, .scratch = scratch, .networks = undefined };
@@ -603,6 +609,7 @@ pub const Table = struct {
         if (c.state == .running) return error.Running;
         for (c.endpoints.items) |e| if (t.networks.find(&e.network) == null) return error.NoSuchNetwork;
         c.starting = true;
+        c.start += 1;
         c.stopping = false;
         c.restarts = 0;
         c.pause_ms = 0;
@@ -815,21 +822,30 @@ pub const Table = struct {
 
     /// Sends `sig` to a running container (`Control`), which then does not run again once it has
     /// ended. `error.NotRunning` when it is not running. One about to run again just does not; one
-    /// being started is signalled once it runs, as Docker's kill waits for the start.
-    pub fn signal(t: *Table, c: *Container, sig: linux.SIG) error{NotRunning}!void {
+    /// being started is signalled once it runs, as Docker's kill waits for the start. Returns which
+    /// start it signalled; given one (`only`), a later one is left alone.
+    pub fn signal(t: *Table, c: *Container, sig: linux.SIG, only: ?u32) error{NotRunning}!u32 {
         while (true) {
             wait: {
                 t.lock();
                 defer t.unlock();
+                const start = c.start;
+                if (only) |o| if (o != start) return error.NotRunning;
                 if (c.starting) break :wait;
                 if (c.state != .running) return error.NotRunning;
                 const first = !c.stopping;
                 t.stopLocked(c);
                 var buf: [8]u8 = undefined;
                 const own = [_]Label{.{ .name = "signal", .value = std.fmt.bufPrint(&buf, "{d}", .{@backingInt(sig)}) catch "" }};
-                if (c.restarting) return if (first) t.tell(c, "kill", &own);
+                if (c.restarting) {
+                    if (first) t.tell(c, "kill", &own);
+                    return start;
+                }
                 const ctl = c.control orelse return error.NotRunning;
-                if (ctl.signal(sig)) return t.tell(c, "kill", &own);
+                if (ctl.signal(sig)) {
+                    t.tell(c, "kill", &own);
+                    return start;
+                }
             }
             // Its helper is not told its program yet, or is just gone: known in a moment.
             _ = linux.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
@@ -913,7 +929,14 @@ pub const Table = struct {
     pub fn isRunning(t: *Table, c: *Container) bool {
         t.lock();
         defer t.unlock();
-        return c.state == .running or c.starting;
+        return isUp(c);
+    }
+
+    /// Whether the start `signal` signalled is not over yet.
+    pub fn startRuns(t: *Table, c: *Container, start: u32) bool {
+        t.lock();
+        defer t.unlock();
+        return isUp(c) and c.start == start;
     }
 
     /// `docker rm`: out of the table and its directory removed. A running one is refused, or
@@ -923,19 +946,18 @@ pub const Table = struct {
         {
             t.lock();
             defer t.unlock();
-            if (c.removed) return error.NoSuchContainer;
-            if (c.restarting and !force) return error.Restarting;
-            if ((c.state == .running or c.starting) and !force) return error.Running;
+            // Looked at again after each wait: it may have been started, or removed, meanwhile.
+            while (true) {
+                if (c.removed) return error.NoSuchContainer;
+                if (!isUp(c)) break;
+                if (!force) return if (c.restarting) error.Restarting else error.Running;
+                t.unlock();
+                defer t.lock();
+                try t.killAndWait(c, wake_fd);
+            }
+            t.unlistLocked(c, volumes);
+            t.notify();
         }
-        if (force) try t.killAndWait(c, wake_fd);
-        t.lock();
-        if (c.removed) {
-            t.unlock();
-            return error.NoSuchContainer;
-        }
-        t.unlistLocked(c, volumes);
-        t.notify();
-        t.unlock();
         t.removeDir(c);
         t.dropLeaving(c);
         t.release(c);
@@ -947,13 +969,16 @@ pub const Table = struct {
         defer t.unwatch(w);
         while (true) {
             t.lock();
-            const busy = c.state == .running or c.starting;
+            const busy = isUp(c);
             t.stopLocked(c);
             if (c.control) |ctl| if (c.state == .running) {
                 _ = ctl.signal(.KILL);
             };
             t.unlock();
-            if (!busy) return;
+            if (!busy) {
+                if (builtin.is_test) if (t.test_killed) |f| f(t, c);
+                return;
+            }
             if (!waitEvent(w, wake_fd, -1)) return error.Stopped;
         }
     }
@@ -2631,6 +2656,62 @@ fn signalLate(_: *anyopaque, _: linux.SIG) bool {
     return false;
 }
 
+/// The runs of a container being removed, each ended by its first signal: the one it is found in,
+/// and the one another client starts once that has ended (`Table.test_killed`).
+const Runs = struct {
+    var killed: [2]std.Io.Event = @splat(.unset);
+    var threads: [2]std.Thread = undefined;
+    var n: usize = 0;
+
+    fn signal(_: *anyopaque, _: linux.SIG) bool {
+        killed[n - 1].set(testing.io);
+        return true;
+    }
+
+    fn start(t: *Table, c: *Container) void {
+        if (n == killed.len) return;
+        t.beginStart(c) catch |e| std.debug.panic("the start: {t}", .{e});
+        n += 1;
+        t.started(c, .{ .ptr = &no_process, .signalFn = signal }, null, 0);
+        threads[n - 1] = std.Thread.spawn(.{}, run, .{ t, c, &killed[n - 1] }) catch |e|
+            std.debug.panic("the run: {t}", .{e});
+    }
+
+    fn run(t: *Table, c: *Container, end: *std.Io.Event) void {
+        end.waitUncancelable(testing.io);
+        t.finish(c, 137, "", 0);
+        t.runEnded();
+    }
+};
+
+test "docker api containers: one started again during a forced remove is killed too" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    var t: Table = .init(testing.allocator, testing.io, root);
+    defer t.deinit();
+    const req = try parsedOk(a, "{\"Image\":\"a\"}");
+    const img: docker_images.Image =
+        .{ .id = "sha256:0", .created_ms = 1, .config = .{}, .lowers = &.{} };
+    const c = try t.create(try configFor(a, req, &img, "abc"), "web", t.newId(), 0);
+    defer t.release(c);
+    Runs.start(&t, c);
+    t.test_killed = Runs.start;
+    const removed = t.remove(c, true, false, -1);
+    const left = t.isRunning(c);
+    // Ended by hand where the remove left it running, as `stopAll` would wait for it for ever.
+    if (left) Runs.killed[1].set(testing.io);
+    for (Runs.threads[0..Runs.n]) |th| th.join();
+    try testing.expectEqual(@as(usize, 2), Runs.n);
+    try removed;
+    try testing.expect(!left);
+    try testing.expectError(error.NoSuchContainer, t.beginStart(c));
+    t.stopAll();
+}
+
 test "stopSignal: a signal's number or name, as Docker reads STOPSIGNAL" {
     const T = struct { []const u8, ?u32 };
     for ([_]T{
@@ -2676,7 +2757,7 @@ test "docker api containers: a restart policy: which ends run again, Docker's pa
     defer t.release(late);
     try t.beginStart(late);
     t.started(late, .{ .ptr = &no_process, .signalFn = signalLate }, null, 0);
-    try t.signal(late, .TERM);
+    _ = try t.signal(late, .TERM, null);
     try testing.expectEqual(@as(u32, 0), deaf);
     t.finish(late, 0, "", 0);
     t.runEnded();
@@ -2700,7 +2781,7 @@ test "docker api containers: a restart policy: which ends run again, Docker's pa
     now += settled_ms;
     try testing.expectEqual(@as(?u32, 100), t.again(c, 0, now));
     // Stopped in its pause: the pause is over at once, and it does not run again.
-    try t.signal(c, .TERM);
+    _ = try t.signal(c, .TERM, null);
     try testing.expect(!t.pause(c, std.math.maxInt(u32)));
     try testing.expect(!t.resumed(c, no_control, now));
     const exits = t.logState(c).exits;
@@ -2719,7 +2800,7 @@ test "docker api containers: a restart policy: which ends run again, Docker's pa
     try testing.expectEqual(@as(?u32, 100), t.again(c, 0, now));
     try testing.expect(t.resumed(c, no_control, now));
     // Killed while it runs: its end is its last.
-    try t.signal(c, .KILL);
+    _ = try t.signal(c, .KILL, null);
     try testing.expectEqual(@as(?u32, null), t.again(c, 137, now));
     t.finish(c, 137, "", now);
     t.runEnded();

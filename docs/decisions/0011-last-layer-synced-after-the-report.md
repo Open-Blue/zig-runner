@@ -26,5 +26,7 @@ Starting the writes earlier was measured too, and gained nothing: the disk has t
   layer.
 - Only the job that made a pending layer may read it. Another job runs the step itself. One from an
   earlier boot is thrown away.
+- A Dockerfile build's layer is made durable before it is stored. Another job's build cannot go on
+  without the stored one, as a step can.
 - After a failed sync the job stores nothing more, and its layers in doubt are removed. A later
   sync that succeeds proves nothing, because Linux reports a write error only once.

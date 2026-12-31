@@ -1644,7 +1644,12 @@ fn settle(s: Store, arena: Allocator, io: std.Io, key: Key, synced: bool) !void 
     }
     // Measured once written, as a publish does: at the rename the blocks of what was only in the
     // page cache were not counted.
-    m.bytes = try treeBytes(arena, io, try join(arena, dir, "fs"));
+    // One this user cannot walk (`enter`) keeps the publish's count: its modes are not changed
+    // while the job may have it mounted.
+    m.bytes = treeBytes(arena, io, try join(arena, dir, "fs")) catch |e| switch (e) {
+        error.Stat, error.OpenDir => m.bytes,
+        else => return e,
+    };
     m.pending = null;
     const new = try join(arena, dir, "meta.new");
     errdefer cwd.deleteFile(io, new) catch |e| logfmt.warn("store_file_not_removed", "path={f} err={t}", .{ logfmt.q(new), e });
@@ -3773,6 +3778,50 @@ test "native store: a deferred publish is renamed in pending, this boot may use 
     // Again is nothing; and the whole entry still reads as it was published.
     try s.settlePending(arena, io, null);
     try std.testing.expect(!log.failed);
+}
+
+test "native store: a deferred layer with a directory its user cannot enter settles" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (epochOf(io, ".") == null) return error.SkipZigTest;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var s = lazyStore(arena);
+    defer _ = linux.close(s.sync_fd.?);
+    s.root = try std.fmt.allocPrint(arena, "{s}/store", .{root});
+    try prepare(arena, io, s.root, .{ .check_parents = false });
+    var never: std.atomic.Value(bool) = .init(false);
+    var fs: [2][]const u8 = undefined;
+    // 0000 cannot be opened; what is in 0640 can be listed, not looked at.
+    for ([_]u32{ 0, 0o640 }, &fs) |mode, *out| {
+        const up = try std.fmt.allocPrint(arena, "{s}/up-{o}", .{ root, mode });
+        try testTree(arena, io, up, &.{"d/sub/f"});
+        const d = try std.fmt.allocPrintSentinel(arena, "{s}/d", .{up}, 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.chmod(d, mode)));
+        var kh: KeyHasher = .plain(up);
+        const k = kh.final();
+        const kl = try s.lockKey(arena, io, k, &never);
+        defer kl.close(io);
+        // The second publish settles the first.
+        const l = try s.publish(arena, io, k, .fetch, up, .{ .log = "", .fc = "" });
+        l.lock.close(io);
+        out.* = l.fs;
+    }
+    defer for (fs) |p| unlockForCleanup(arena, p);
+    try s.settlePending(arena, io, null);
+    try std.testing.expect(!s.sync_log.?.failed);
+    for (fs, [_]u32{ 0, 0o640 }) |p, mode| {
+        const m = try metaOf(arena, io, std.fs.path.dirname(p).?);
+        try std.testing.expect(m.pending == null and m.bytes > 0);
+        var st: linux.Statx = undefined;
+        const d = try std.fmt.allocPrintSentinel(arena, "{s}/d", .{p}, 0);
+        const rc = linux.statx(linux.AT.FDCWD, d, 0, stat_mask, &st);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        try std.testing.expectEqual(mode, st.mode & 0o7777);
+    }
 }
 
 test "native store: a pending layer of another boot is refused and evicted, and one cut short is no durable layer" {

@@ -787,7 +787,17 @@ fn runTreeJob(w: *Worker, arena: Allocator, io: std.Io, n: usize) !void {
 fn runBuild(w: *Worker, arena: Allocator, io: std.Io, dir: []const u8, n: usize) !void {
     var held: std.ArrayList(std.Io.File) = .empty;
     defer for (held.items) |l| l.close(io);
-    const ls: layers.Store = .{ .dir = dir, .store = w.store, .held = &held, .scope = "repo", .userns = "mapped" };
+    // As a job has its store (`Backend.init`).
+    var store = w.store;
+    if (w.cfg.defer_sync) {
+        store.defer_sync = true;
+        store.sync_log = Store.newSyncLog(arena) orelse return error.OutOfMemory;
+        store.sync_fd = Store.syncCursor(arena, io, store.root, store.sync_log, 0);
+    }
+    defer if (store.sync_fd) |fd| {
+        _ = linux.close(fd);
+    };
+    const ls: layers.Store = .{ .dir = dir, .store = store, .held = &held, .scope = "repo", .userns = "mapped" };
     var got: [builds]?[]const u8 = @splat(null);
     for (0..1 + w.rand.uintLessThan(usize, 3)) |_| {
         const b = w.rand.uintLessThan(usize, builds);
