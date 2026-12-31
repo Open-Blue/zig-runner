@@ -33,6 +33,8 @@ const Live = @import("../live.zig").Live;
 const admission = @import("../admission.zig");
 const priority = @import("../priority.zig");
 const upload = @import("upload.zig");
+const end_report = @import("end_report.zig");
+const results = @import("../github/results.zig");
 const Runner = @import("../loop.zig").Runner;
 const Cycle = @import("../loop.zig").Cycle;
 const Registering = @import("../loop.zig").Registering;
@@ -335,7 +337,7 @@ pub fn handleJob(c: Runner, session: Listening, body: []const u8) !Cycle {
     }
 
     const conclusion = jobConclusion(result);
-    const failed = try completeJobWithRetry(c, jr, job, conclusion, shown, result, log.currentSecrets());
+    const failed = try completeJobWithRetry(c, jr, job, conclusion, shown, result, log.currentSecrets(), &complete_retry_ms);
     counted.finished(.of(result.cancelled, result.succeeded));
     if (failed == null) try sayJob(log, c.arena, job, "job {s}", .{@tagName(conclusion)});
     // The result is with GitHub: the job's hold needs no more renewing, and the teardown can go.
@@ -1006,43 +1008,42 @@ fn completeJobWithRetry(
     result: job_steps.Result,
     /// The job's secrets and masks, which annotations are redacted with.
     secrets: []const []const u8,
+    delays_ms: []const i64,
 ) !?Cycle {
     const step_json = try upload.stepResultsJson(c.arena, shown);
     const annotations_json = try upload.annotationsJson(c.arena, shown, result.annotations, secrets);
-    var done = completeJob(
-        c,
-        jr,
-        job,
-        conclusion,
-        step_json,
-        result.outputs,
-        annotations_json,
-        result.environment_url,
-    ) catch |e|
+    var retry: CompleteRetry = .{ .budget = .init(c.io), .delays_ms = delays_ms };
+    var done = completeJob(c, jr, job, conclusion, step_json, result.outputs, annotations_json, result.environment_url, &retry) catch |e|
         return try fail(c, "completejob", e);
     if (done.status.class() != .success) {
         try logfmt.line(c.err, .warn, "completejob_failed", "http={d} body={f} retry=without_annotations", .{
             @backingInt(done.status), logfmt.q(done.body[0..@min(done.body.len, 200)]),
         });
-        done = completeJob(
-            c,
-            jr,
-            job,
-            conclusion,
-            "[]",
-            result.outputs,
-            "[]",
-            result.environment_url,
-        ) catch |e|
+        done = completeJob(c, jr, job, conclusion, "[]", result.outputs, "[]", result.environment_url, &retry) catch |e|
             return try fail(c, "completejob", e);
         if (done.status.class() != .success) return try failBody(c, "completejob", done);
     }
     return null;
 }
 
-/// completejob, tried again (after 2, 5 and 10 s) when the request fails or GitHub answers 5xx:
+/// Waits between completejob's tries, the last one repeated.
+const complete_retry_ms = [_]i64{ 2_000, 5_000, 10_000, 20_000, 30_000 };
+
+/// How many 500s end the tries of one form of a completejob: it may be what the form says.
+const complete_500s = 4;
+
+/// What a job's completejobs, with the annotations and without, share.
+const CompleteRetry = struct {
+    budget: end_report.Budget,
+    delays_ms: []const i64,
+    /// A try got no answer, so GitHub may have taken it.
+    unsure: bool = false,
+};
+
+/// completejob, tried again within `retry` when the request fails or GitHub answers 5xx or 429:
 /// a job not completed stays held, and once its hold runs out GitHub fails it ("lost
-/// communication") whatever its steps did. The hold is still being renewed meanwhile.
+/// communication") whatever its steps did. The hold is still being renewed meanwhile. A job that is
+/// gone after a try without an answer was completed by that try.
 fn completeJob(
     c: Runner,
     jr: runservice.JobRequest,
@@ -1052,9 +1053,10 @@ fn completeJob(
     outputs: []const job_mod.EnvVar,
     annotations_json: []const u8,
     environment_url: ?[]const u8,
+    retry: *CompleteRetry,
 ) !broker.Response {
-    const delays = [_]i64{ 2, 5, 10 };
     var attempt: usize = 0;
+    var internal: u32 = 0;
     while (true) : (attempt += 1) {
         const r = runservice.complete(
             c.arena,
@@ -1070,19 +1072,31 @@ fn completeJob(
             environment_url,
         );
         // Cancelled: not tried again, nor reported as a retry.
-        const retry = if (r) |resp| retryable(resp) else |e| e != error.Canceled;
-        if (!retry or attempt == delays.len) return r;
+        const again = if (r) |resp| retryable(resp) else |e| e != error.Canceled and e != error.OutOfMemory;
+        if (r) |resp| {
+            if (retry.unsure and (resp.status == .not_found or resp.status == .conflict)) {
+                try logfmt.line(c.err, .warn, "completejob_answer_lost", "http={d}", .{@backingInt(resp.status)});
+                var taken = resp;
+                taken.status = .ok;
+                return taken;
+            }
+            if (resp.status == .internal_server_error) internal += 1;
+        } else |e| if (!results.neverSent(e)) {
+            retry.unsure = true;
+        }
+        if (!again or internal == complete_500s) return r;
         const asked: i64 = if (r) |resp| resp.wait_ms else |_| 0;
-        const wait_ms = ratelimit.wait(c.io, delays[attempt] * std.time.ms_per_s, asked);
-        // The wait itself (it can be longer than the table's: `Retry-After`), rounded up. Not cut
-        // short by a stop: a job not completed stays held, and a job's cancel ends this sleep.
+        const wait_ms = ratelimit.wait(c.io, retry.delays_ms[@min(attempt, retry.delays_ms.len - 1)], asked);
+        // The wait itself (it can be longer than the table's: `Retry-After`), rounded up. A job's
+        // cancel ends it.
         const wait_s = @divFloor(wait_ms + std.time.ms_per_s - 1, std.time.ms_per_s);
         if (r) |resp| {
             try logfmt.line(c.err, .warn, "completejob_retry", "http={d} wait_s={d}", .{
                 @backingInt(resp.status), wait_s,
             });
         } else |e| try logfmt.line(c.err, .warn, "completejob_retry", "err={t} wait_s={d}", .{ e, wait_s });
-        try c.io.sleep(.fromMilliseconds(wait_ms), .awake);
+        try c.err.flush();
+        if (!try retry.budget.wait(wait_ms)) return r;
     }
 }
 
@@ -2000,6 +2014,59 @@ test "acquirejob is tried again after a 5xx or a failed connection, not after a 
         if (acquire(c, jr, "token", &retry_ms)) |_| return error.TestUnexpectedResult else |_| {}
         const retries = std.mem.count(u8, out.buffered(), "trying again");
         try std.testing.expectEqual(@as(usize, 2), retries);
+    }
+}
+
+/// `completeJobWithRetry` against a GitHub that answers completejob with `answers` in turn.
+fn completeAgainst(answers: []const []const u8, server: *@import("../testing/github_testserver.zig").Server, said: *std.Io.Writer) !?Cycle {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    server.complete_answers = answers;
+    var url_buf: [64]u8 = undefined;
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    const c = testRunner(arena, &log, said, &cfg);
+    const jr: runservice.JobRequest = .{
+        .runner_request_id = "r",
+        .run_service_url = try arena.dupe(u8, server.url(&url_buf, "127.0.0.1", "/run")),
+    };
+    const steps: job_steps.Result = .{ .steps = &.{}, .runner_error = null, .succeeded = true };
+    return completeJobWithRetry(c, jr, @import("../testing/steps.zig").testJob(&.{}), .succeeded, &.{}, steps, &.{}, &.{1});
+}
+
+test "a job's result is reported through an outage, once, and a refusal is not one" {
+    const Case = struct {
+        answers: []const []const u8,
+        completed: bool = true,
+        asked: u32,
+        said: []const u8 = "",
+    };
+    const down = "503 Service Unavailable";
+    const lost = "";
+    for ([_]Case{
+        // Longer than the three retries it had.
+        .{ .answers = &(@as([12][]const u8, @splat(down)) ++ .{"200 OK"}), .asked = 13 },
+        .{ .answers = &.{ down, "429 Too Many Requests", "502 Bad Gateway", "504 Gateway Timeout", down, "200 OK" }, .asked = 6 },
+        // Taken, its answer lost (each try is sent twice, `Resend.once_more`): the job is gone then.
+        .{ .answers = &.{ lost, lost, "404 Not Found" }, .asked = 3, .said = "kind=completejob_answer_lost http=404" },
+        // Gone with no try unanswered: the result is lost, and said to be.
+        .{ .answers = &.{ down, "404 Not Found", "404 Not Found" }, .asked = 3, .completed = false, .said = "kind=exchange_failed what=completejob http=404" },
+        // What the annotations say may be what GitHub fails on.
+        .{ .answers = &(@as([4][]const u8, @splat("500 Internal Server Error")) ++ .{"200 OK"}), .asked = 5, .said = "retry=without_annotations" },
+    }) |case| {
+        var server: @import("../testing/github_testserver.zig").Server = undefined;
+        try server.start();
+        defer server.stop();
+        var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer err.deinit();
+        const failed = try completeAgainst(case.answers, &server, &err.writer);
+        errdefer std.debug.print("{s}\n", .{err.written()});
+        try std.testing.expectEqual(case.completed, failed == null);
+        try std.testing.expectEqual(case.asked, server.completes.load(.acquire));
+        try std.testing.expect(std.mem.indexOf(u8, err.written(), case.said) != null);
     }
 }
 

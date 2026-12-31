@@ -20,6 +20,7 @@ const job_steps = @import("../steps.zig");
 const job_mod = @import("../job.zig");
 const sink = @import("../sink.zig");
 const redact = @import("../redact.zig");
+const end_report = @import("../loop/end_report.zig");
 const client_mod = @import("client.zig");
 const task_mod = @import("task.zig");
 
@@ -83,6 +84,8 @@ pub const Reporter = struct {
     /// How long after the instance's cancel the job's queries are stopped too, as the grace GitHub
     /// gives a cancelled job (`loop/job.zig`, `CancelWatch.cancelLimitMs`).
     cancel_limit_ms: i64 = 285 * std.time.ms_per_s,
+    /// The longest wait between the tries of the end's report. A test shortens it.
+    retry_max_ms: i64 = 10_000,
 
     /// Everything below is guarded by `mu`.
     mu: std.Io.Mutex = .init,
@@ -101,6 +104,10 @@ pub const Reporter = struct {
     server_result: Result = .unspecified,
     /// The job's result is with the instance.
     finished: bool = false,
+    /// `finish` has been told the result, whether or not it could report it: no other is the job's.
+    concluded: bool = false,
+    /// The pool is going away: `finish` does not wait out an outage.
+    hurry: bool = false,
 
     /// One report at a time: the pump's and the end's.
     send_mu: std.Io.Mutex = .init,
@@ -110,6 +117,8 @@ pub const Reporter = struct {
     /// What the instance last said when it refused a report, for that line (guarded by `send_mu`).
     refusal: [160]u8 = undefined,
     refusal_len: usize = 0,
+    /// Whether that call met an instance that is down or busy (`Failure.outage`).
+    outage: bool = false,
 
     /// A reporter for the task, with its steps from the workflow (`step_names` are their names as
     /// the workflow gives them; the backends say the evaluated ones as each starts). The job's
@@ -467,7 +476,7 @@ pub const Reporter = struct {
             if (n == 0 and !final) return;
             const no_more = final and last;
             const ack = r.client.updateLog(arena, r.io, r.task_id, first, batch, no_more, &failure) catch |e| {
-                r.keepRefusal(failure);
+                r.keepRefusal(failure, e);
                 return e;
             };
             if (ack < first) return error.LogsLost;
@@ -491,7 +500,8 @@ pub const Reporter = struct {
         }
     }
 
-    fn keepRefusal(r: *Reporter, failure: Failure) void {
+    fn keepRefusal(r: *Reporter, failure: Failure, e: anyerror) void {
+        r.outage = failure.outage(e);
         const n = @min(failure.message.len, r.refusal.len);
         @memcpy(r.refusal[0..n], failure.message[0..n]);
         r.refusal_len = n;
@@ -509,7 +519,7 @@ pub const Reporter = struct {
         const report = try r.snapshot(arena, result, stopped_ms);
         var failure: Failure = .{};
         const answer = r.client.updateTask(arena, r.io, report, &failure) catch |e| {
-            r.keepRefusal(failure);
+            r.keepRefusal(failure, e);
             return e;
         };
         r.mu.lockUncancelable(r.io);
@@ -583,8 +593,10 @@ pub const Reporter = struct {
 
     /// What the instance is told when the job ends: every step's result (the job's, for one
     /// that was running; skipped, or cancelled when the job was, for one that never started),
-    /// the rest of the log, the summaries (Forgejo), and the job's result, each retried for a
-    /// while (`flushFinal` in `act_runner`: ten tries, the wait doubling).
+    /// the rest of the log, the summaries (Forgejo), and the job's result. An instance that is down
+    /// is tried again for about ten minutes, after which it would fail the task itself; one that
+    /// refuses, ten times (as `act_runner`'s `flushFinal`). A log it refuses does not keep the
+    /// result back.
     pub fn finish(
         r: *Reporter,
         arena: Allocator,
@@ -592,6 +604,7 @@ pub const Reporter = struct {
         run: job_steps.Result,
         summaries: []const []const u8,
     ) !void {
+        r.concluded = true;
         r.stop.store(true, .release);
         const ended_ms = now(r.io);
         r.finishSteps(result, run, ended_ms);
@@ -599,38 +612,56 @@ pub const Reporter = struct {
             var buf: [128]u8 = undefined;
             r.say(std.fmt.bufPrint(&buf, "{d} log line(s) were not kept: the instance did not take them", .{r.dropped}) catch "log lines were not kept");
         }
-        var failure: ?anyerror = null;
-        var attempt: u5 = 0;
-        while (attempt < 10) : (attempt += 1) {
-            if (attempt > 0) {
-                const wait_ms: u64 = (@as(u64, 100) << attempt) / 2;
-                const wait = std.math.cast(i64, @min(wait_ms, 10_000)) orelse 10_000;
-                // Cancelled: given up, and the cancel is the caller's to see, not a failure.
-                try r.io.sleep(.fromMilliseconds(wait), .awake);
+        var budget: end_report.Budget = .init(r.io);
+        if (r.hurry) budget.hurry();
+        var send_log = true;
+        var send_summaries = r.client.flavor == .forgejo;
+        var refused: u32 = 0;
+        var tries: u6 = 0;
+        while (true) {
+            r.outage = false;
+            const e = if (r.finishOnce(arena, result, ended_ms, summaries, &send_log, &send_summaries)) |_| {
+                r.finished = true;
+                return;
+            } else |e| e;
+            if (e == error.Canceled or e == error.OutOfMemory) return e;
+            if (!r.outage) refused += 1;
+            if (refused == max_refused) {
+                if (!send_log) return e;
+                logfmt.warn("gitea_log_refused", "task={d} err={t}", .{ r.task_id, e });
+                send_log = false;
+                refused = 0;
             }
-            failure = null;
-            r.flushLog(arena, true) catch |e| {
-                if (e == error.Canceled) return e;
-                failure = e;
-                continue;
-            };
-            if (r.client.flavor == .forgejo) r.sendSummaries(arena, summaries);
-            r.send_mu.lockUncancelable(r.io);
-            defer r.send_mu.unlock(r.io);
-            r.reportStateLocked(arena, result, ended_ms) catch |e| {
-                if (e == error.Canceled) return e;
-                failure = e;
-                continue;
-            };
-            r.finished = true;
-            return;
+            // Cancelled: given up, and the cancel is the caller's to see, not a failure.
+            if (!try budget.wait(@min(@as(i64, 100) << tries, r.retry_max_ms))) return e;
+            tries = @min(tries + 1, 20);
         }
-        return failure orelse error.NotReported;
     }
 
-    /// Forgejo's step summaries, by the workflow step they belong to. A failure is said and not
-    /// retried: the job's result matters more than its summary.
-    fn sendSummaries(r: *Reporter, arena: Allocator, summaries: []const []const u8) void {
+    const max_refused = 10;
+
+    /// The end's reports, once. What the instance has taken for good is not sent again.
+    fn finishOnce(
+        r: *Reporter,
+        arena: Allocator,
+        result: Result,
+        ended_ms: i64,
+        summaries: []const []const u8,
+        send_log: *bool,
+        send_summaries: *bool,
+    ) !void {
+        if (send_log.*) try r.flushLog(arena, true);
+        send_log.* = false;
+        if (send_summaries.*) send_summaries.* = !r.sendSummaries(arena, summaries);
+        r.send_mu.lockUncancelable(r.io);
+        defer r.send_mu.unlock(r.io);
+        return r.reportStateLocked(arena, result, ended_ms);
+    }
+
+    /// Forgejo's step summaries, by the workflow step they belong to: false when the instance is
+    /// down, for another try with the job's result. Any other failure is said and not retried: the
+    /// result matters more than its summary.
+    fn sendSummaries(r: *Reporter, arena: Allocator, summaries: []const []const u8) bool {
         var list: std.ArrayList(client_mod.Summary) = .empty;
         r.mu.lockUncancelable(r.io);
         for (r.steps.items) |s| {
@@ -640,20 +671,25 @@ pub const Reporter = struct {
                 logfmt.warn("gitea_summary_dropped", "step={d} err={t}", .{ s.number, e });
         }
         r.mu.unlock(r.io);
-        if (list.items.len == 0) return;
+        if (list.items.len == 0) return true;
         var failure: Failure = .{};
         r.client.updateStepSummary(arena, r.io, r.task_id, list.items, &failure) catch |e| {
             // Cancelled: not a failure to say; asked for again, so `finish` sees it next.
-            if (e == error.Canceled) return r.io.recancel();
+            if (e == error.Canceled) {
+                r.io.recancel();
+                return true;
+            }
             var buf: [200]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "gitea: task {d}: step summaries not reported ({s}{s}{s})", .{
                 r.task_id,
                 @errorName(e),
                 if (failure.message.len > 0) ": " else "",
                 failure.message,
-            }) catch return;
+            }) catch return true;
             r.log.say(text) catch |le| logfmt.warn("gitea_log_not_written", "err={t}", .{le});
+            return !failure.outage(e);
         };
+        return true;
     }
 
     /// Gives every step its last state: from the job's `run` where the backends have it, and the
@@ -923,6 +959,47 @@ test "an output the instance has not accepted keeps the end from finishing, unti
     try std.testing.expect(has(rig.server.nth("UpdateTask", 1).body, "\"outputs\":{\"k\":\"v\"}"));
     try r.reportState(rig.arena.allocator(), .success);
     try std.testing.expect(!has(rig.lastTask(), "outputs"));
+}
+
+test "the end is reported through an outage, and a log the instance refuses does not keep the result back" {
+    const steps = [_]job_steps.StepResult{.{ .name = "only", .outcome = .success, .started_ms = 1_000, .completed_ms = 2_000 }};
+    const ended: job_steps.Result = .{ .steps = @constCast(&steps), .runner_error = null, .succeeded = true };
+    const summaries = [_][]const u8{"# done"};
+    for ([_]client_mod.Flavor{ .gitea, .forgejo }) |flavor| {
+        var rig: Rig = undefined;
+        var r = try rig.init(flavor, &.{"only"}, &.{});
+        defer rig.deinit(&r);
+        r.retry_max_ms = 1;
+        // Longer than the ten tries it had, at the log and again at the result.
+        for (0..12) |_| try rig.server.reply("UpdateLog", "503 Service Unavailable", "");
+        for (0..12) |_| try rig.server.reply("UpdateTask", "502 Bad Gateway", "");
+        try rig.server.replyAlways("UpdateStepSummary", "200 OK", "{}");
+        try r.finish(rig.arena.allocator(), .success, ended, &summaries);
+        try std.testing.expect(r.finished);
+        try std.testing.expectEqual(@as(usize, 13), rig.server.count("UpdateLog"));
+        try std.testing.expectEqual(@as(usize, 13), rig.server.count("UpdateTask"));
+        try std.testing.expectEqual(@as(usize, @intFromBool(flavor == .forgejo)), rig.server.count("UpdateStepSummary"));
+        try std.testing.expect(has(rig.lastTask(), "\"result\":\"RESULT_SUCCESS\""));
+    }
+    {
+        var rig: Rig = undefined;
+        var r = try rig.init(.gitea, &.{"only"}, &.{});
+        defer rig.deinit(&r);
+        r.retry_max_ms = 1;
+        for (0..30) |_| try rig.server.reply("UpdateLog", "400 Bad Request", "{\"code\":\"invalid_argument\"}");
+        try r.finish(rig.arena.allocator(), .success, ended, &.{});
+        try std.testing.expectEqual(@as(usize, 10), rig.server.count("UpdateLog"));
+        try std.testing.expect(has(rig.lastTask(), "\"result\":\"RESULT_SUCCESS\""));
+    }
+    // An instance that refuses the result is not asked for ten minutes.
+    var rig: Rig = undefined;
+    var r = try rig.init(.gitea, &.{"only"}, &.{});
+    defer rig.deinit(&r);
+    r.retry_max_ms = 1;
+    for (0..30) |_| try rig.server.reply("UpdateTask", "404 Not Found", "{\"code\":\"not_found\"}");
+    try std.testing.expectError(error.Rejected, r.finish(rig.arena.allocator(), .success, ended, &.{}));
+    try std.testing.expectEqual(@as(usize, 10), rig.server.count("UpdateTask"));
+    try std.testing.expect(!r.finished and r.concluded);
 }
 
 test "steps are given results the way the instances want them" {
