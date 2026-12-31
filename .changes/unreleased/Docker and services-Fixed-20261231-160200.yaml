@@ -1,0 +1,6 @@
+component: Docker and services
+kind: Fixed
+body: 'A `docker stop` with a very long timeout waits, where it could end the runner.'
+time: 2026-12-31T16:02:00.00000-05:00
+custom:
+    PR: "1062"

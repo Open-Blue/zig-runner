@@ -2235,7 +2235,7 @@ fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     const start = t.signal(c, if (secs == 0) .KILL else sig, null) catch return empty_answer;
     defer t.stopped(c);
     // -1 waits for as long as it takes, as Docker's does.
-    const deadline: ?u64 = if (secs < 0) null else nowMs() + @abs(secs) * 1000;
+    const deadline: ?u64 = if (secs < 0) null else nowMs() +| @abs(secs) *| 1000;
     var killed = secs == 0;
     while (t.startRuns(c, start)) {
         const left: i32 = if (killed or deadline == null) -1 else std.math.lossyCast(i32, deadline.? -| nowMs());
@@ -7203,6 +7203,36 @@ test "docker api: stop sends the image's STOPSIGNAL, the create's over it, and t
         try expectContains(try demux(a, logs.body), t[3]);
     }
     try expectAnswer(try createWith(f.path, a, "", "{\"Image\":\"nginx:1\",\"StopSignal\":\"BOGUS\"}"), 400, "invalid signal: BOGUS");
+    _ = f.finish();
+}
+
+test "docker api: a number at either end of its range is taken as one, and the API still answers" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const most = "9223372036854775807";
+    const least = "-9223372036854775808";
+    const made = try createWith(f.path, a, "?name=sl", "{\"Image\":\"sleeper:1\",\"StopTimeout\":" ++ most ++
+        ",\"Healthcheck\":{\"Test\":[\"NONE\"],\"Interval\":" ++ most ++ ",\"StartPeriod\":" ++ most ++ ",\"Retries\":" ++ most ++ "}}");
+    try testing.expectEqual(@as(u16, 201), made.status);
+    for ([_][]const u8{ "?t=" ++ most, "?t=" ++ least, "?t=9223372036854776", "" }) |t| {
+        try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/sl/start")).status);
+        const stopped = try call(f.path, a, "POST", try std.fmt.allocPrint(a, "/containers/sl/stop{s}", .{t}));
+        try testing.expectEqual(@as(u16, 204), stopped.status);
+    }
+    for ([_][]const u8{ most, least }) |n| for ([_][]const u8{
+        "/containers/json?limit=",
+        "/containers/sl/logs?stdout=1&tail=",
+        "/containers/sl/logs?stdout=1&since=",
+        "/events?until=1&since=",
+    }) |path| {
+        const got = try call(f.path, a, "GET", try std.fmt.allocPrint(a, "{s}{s}", .{ path, n }));
+        try testing.expectEqual(@as(u16, 200), got.status);
+    };
+    try testing.expectEqual(@as(u16, 200), (try call(f.path, a, "GET", "/events?until=" ++ least)).status);
     _ = f.finish();
 }
 
