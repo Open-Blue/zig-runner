@@ -288,6 +288,19 @@ pub const Job = struct {
         // Not the runtime token of a Gitea or Forgejo task: git would be refused with it.
         return if (job.github.forge == .github) job.job_token else "";
     }
+
+    /// Whether the job's token can change nothing: the server told its permissions, and each is
+    /// `read` or `none`. Gitea and Forgejo tell none.
+    pub fn tokenOnlyReads(job: Job, arena: Allocator) bool {
+        if (job.token_permissions.len == 0) return false;
+        const p = std.json.parseFromSliceLeaky(std.json.Value, arena, job.token_permissions, .{}) catch return false;
+        if (p != .object or p.object.count() == 0) return false;
+        for (p.object.values()) |v| {
+            if (v != .string) return false;
+            if (!std.mem.eql(u8, v.string, "read") and !std.mem.eql(u8, v.string, "none")) return false;
+        }
+        return true;
+    }
 };
 
 /// `defaults.run`: its two settings, each a literal or an expression.

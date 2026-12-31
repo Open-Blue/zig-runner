@@ -2240,6 +2240,45 @@ pub fn treeBytes(arena: Allocator, io: std.Io, p: []const u8) !u64 {
     return (try treeSize(arena, io, p)).bytes;
 }
 
+/// Whether `ctx.holds(text)` is true of any file of the tree. A tree of more than `max` bytes of
+/// files, or one that cannot all be read, is an error.
+pub fn anyFile(arena: Allocator, io: std.Io, p: []const u8, max: u64, ctx: anytype) !bool {
+    const root = try openRoot(arena, p);
+    defer _ = linux.close(root);
+    var stack: std.ArrayList([]const u8) = .empty;
+    try stack.append(arena, "");
+    var left = max;
+    while (stack.pop()) |rel| {
+        const fd = if (rel.len == 0) root else try openRel(arena, root, rel);
+        defer if (fd != root) {
+            _ = linux.close(fd);
+        };
+        for (try listDir(arena, io, fd)) |n| switch (n.kind()) {
+            linux.S.IFDIR => try stack.append(arena, if (rel.len == 0)
+                try arena.dupe(u8, n.name)
+            else
+                try std.fmt.allocPrint(arena, "{s}/{s}", .{ rel, n.name })),
+            linux.S.IFREG => {
+                if (n.st.size > left) return error.TooLarge;
+                left -= n.st.size;
+                const f = openPlainAt(fd, n.name) orelse return error.Open;
+                defer f.close(io);
+                const text = try arena.alloc(u8, std.math.cast(usize, n.st.size) orelse return error.TooLarge);
+                defer arena.free(text);
+                var got: usize = 0;
+                while (got < text.len) {
+                    const r = linux.read(f.handle, text[got..].ptr, text.len - got);
+                    if (linux.errno(r) != .SUCCESS or r == 0) return error.Read;
+                    got += r;
+                }
+                if (ctx.holds(text)) return true;
+            },
+            else => {},
+        };
+    }
+    return false;
+}
+
 const TreeSize = struct {
     /// Each inode counted once.
     bytes: u64 = 0,

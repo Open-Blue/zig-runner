@@ -185,6 +185,8 @@ not_native: []const u8 = "",
 /// job fails with the reason as it is, not as one native cannot run.
 job_fault: bool = false,
 binds: []const sandbox.Spec.Bind,
+/// Those of `binds` that `applyMounts` added: a JavaScript runtime's files.
+runtime_binds: []const sandbox.Spec.Bind = &.{},
 /// The host's resolver and hosts file over the image's (`jobBinds`), in `binds` too; services get
 /// these and `service_binds` (`serviceBinds`).
 etc_binds: []const sandbox.Spec.Bind = &.{},
@@ -548,10 +550,13 @@ pub const Layer = struct {
     name: []const u8,
     /// Where it is, for the runner's reads (`readFile`): in the job's directory, or the store's.
     path: []const u8,
-    /// The key of the state the stack up to this layer is (`keyFor`), when it is in the store:
-    /// replayed from it or published to it, as `run`'s (`Store.stateKey`). Only a stored layer's
-    /// key is a parent's.
+    /// The key of the state the stack up to this layer is: a stored layer's, as its run's
+    /// (`Store.stateKey`), or one made from what a JavaScript action left (`parentKey`). Only a
+    /// keyed layer is a parent.
     key: ?Store.Key = null,
+    /// A JavaScript action's layer, or its runtime's mount points, that `parentKey` may key by what
+    /// it holds (`leftByAction`).
+    by_content: bool = false,
     /// On a root runner, whether its files have the canonical ids (0 to 65535, as the job's
     /// namespace sees them: `Store.unshift`), so every step sees it through the job's ids, an
     /// idmapped mount (`Spec.canonical`). A stored layer has, and so does a flattened one; the
@@ -2769,6 +2774,13 @@ pub fn execScript(
         const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, answer.written(), .{});
         const out = try x.collect(num, data);
         x.loadPendingMatchers(num);
+        // An action's file commands are read by now, and no two jobs' are alike: @actions/core puts
+        // each value between random markers, and the combined file names the job. The values reach
+        // later steps' keys through their env and scripts.
+        if (resolved == .run and resolved.run.js_action and b.kept == null) {
+            sandbox.unlinkIn(arena, layer, all_path);
+            for (scripts.fc_kinds) |k| sandbox.unlinkIn(arena, layer, try scripts.fcPath(arena, k, fc));
+        }
         // What a step did through the job's Docker API is in no key: it is not stored, and the
         // steps after it run uncached (as after a log too big to store).
         // The step's processes are gone: what they sent the API is taken in and counted first.
@@ -2780,8 +2792,38 @@ pub fn execScript(
             "run until the job ends, and neither it nor the steps after it are stored for replay");
         if (claim.key) |k| if (ended.code == 0 and out.code == 0 and !used_api) if (live.record) |r|
             try b.publishTop(k, .step, .{ .log = r.items, .fc = all orelse "" });
+        if (resolved == .run and resolved.run.js_action and !used_api)
+            b.layers.items[b.layers.items.len - 1].by_content = try b.leftByAction(x, secret_env_in);
         return out;
     }
+}
+
+/// The most a JavaScript action may leave and still key the steps after it: it is read twice, once
+/// for the job's secrets and once for its digest.
+const max_action_bytes = 64 << 20;
+
+/// Whether the top layer, which a JavaScript action's script just left, may key the steps after it
+/// by what it holds (docs/decisions/0008-step-key-is-its-inputs.md). Not when the action could have
+/// changed something outside the job, which a later step may look at and no layer shows: its token
+/// can write, or it was given a secret of the user's. Nor when it left a secret, as a layer stored
+/// above it could hold a copy.
+fn leftByAction(b: *Backend, x: *Exec, secrets: []const job_steps.SecretRef) error{Canceled}!bool {
+    const top = b.layers.items[b.layers.items.len - 1];
+    if (b.store == null or top.shared or b.cargo_layer != null) return false;
+    if (!x.job.tokenOnlyReads(b.arena)) return false;
+    for (secrets) |s| {
+        const v = plaintext(x, s.id);
+        if (!std.mem.eql(u8, v, x.job.job_token) and !std.mem.eql(u8, v, x.job.gitToken())) return false;
+    }
+    const Held = struct {
+        sh: @FieldType(Exec, "sh"),
+        pub fn holds(h: @This(), text: []const u8) bool {
+            return h.sh.holdsSecret(text, 3);
+        }
+    };
+    const held = Store.anyFile(b.arena, b.io, top.path, max_action_bytes, Held{ .sh = x.sh }) catch |e|
+        return if (e == error.Canceled) error.Canceled else false;
+    return !held;
 }
 
 /// With step debug: where step `num`'s time went (`phases.zig`), from its key's claim to its
@@ -3841,6 +3883,9 @@ fn applyMounts(b: *Backend, mounts: []const job_steps.Mount, files: *std.ArrayLi
         out.tail(),
     );
     b.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.binds, binds.items });
+    b.runtime_binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ b.runtime_binds, binds.items });
+    // Empty files and directories at fixed paths.
+    b.layers.items[b.layers.items.len - 1].by_content = true;
     return null;
 }
 
@@ -4919,10 +4964,53 @@ fn layerName(b: *Backend, kind: u8) ![]const u8 {
     return std.fmt.allocPrint(b.arena, "{c}{d}", .{ kind, b.next_layer });
 }
 
+/// The key of the stack as it is, for what goes on it: its top layer's, or the base's parent
+/// (`below`) when it is empty. Above JavaScript actions' layers it is made from the key below them,
+/// a digest of what each holds and the runtime bound over them, and kept as the top's. Null when
+/// some other layer has no key, or when the job installed something in the tool cache: that is in no
+/// layer, and the trees' digests in the env are of before.
+fn parentKey(b: *Backend) error{ Canceled, OutOfMemory }!?Store.Key {
+    const layers = b.layers.items;
+    if (layers.len == 0) return b.below();
+    const top = &layers[layers.len - 1];
+    if (top.key) |k| return k;
+    var from = layers.len;
+    while (from > 0 and layers[from - 1].key == null) : (from -= 1)
+        if (!layers[from - 1].by_content or layers[from - 1].shared) return null;
+    if (b.cache_plan.tool_cache_host != null) {
+        const upper = b.tool_upper orelse return null;
+        if (b.tool_trees == null) return null;
+        var dir = std.Io.Dir.cwd().openDir(b.io, upper, .{ .iterate = true }) catch return null;
+        defer dir.close(b.io);
+        var it = dir.iterate();
+        if ((it.next(b.io) catch return null) != null) return null;
+    }
+    const under = if (from > 0) layers[from - 1].key.? else (try b.below()) orelse return null;
+    var h: Store.KeyHasher = .init(.output_keyed);
+    h.field(&under);
+    h.int(layers.len - from);
+    for (layers[from..]) |l| {
+        const as = if (l.canonical or b.how.userns != .mapped) b.ids() else b.slotIds();
+        const digest = Store.treeDigest(b.arena, b.io, l.path, .content, as) catch |e| switch (e) {
+            error.Canceled, error.OutOfMemory => |known| return known,
+            else => return null,
+        };
+        h.field(&digest);
+    }
+    h.int(b.runtime_binds.len);
+    for (b.runtime_binds) |bd| {
+        // One in the job's directory is a copy named for its image (`js.cxxRuntime`).
+        h.field(if (std.mem.startsWith(u8, bd.host, b.dir)) bd.host[b.dir.len..] else bd.host);
+        h.field(bd.at);
+    }
+    top.key = h.final();
+    return top.key;
+}
+
 /// The key of an exec of `script` on the stack as it is, in `Store.KeyHasher`'s format:
 /// `Key = parent · script · stable env`. Null without the store, or when the stack's top is not in
-/// it (a step that always runs, or failed, or was not published, a Docker action's step, a
-/// JavaScript action's mount points): nothing after such a layer is replayed or published, as in
+/// it (a step that always runs, or failed, or was not published, a Docker action's step) or keyed
+/// by what it holds (`parentKey`): nothing after such a layer is replayed or published, as in
 /// BuildKit a new parent makes every later key new, so what an image or a mount holds never needs
 /// to be in a key (`Native.ops_keep_chained`). The env is the container's in its order, without the
 /// volatile names (`Store.stableEnv`). After that core (`KeyHasher.core`) comes the rest: who
@@ -4939,10 +5027,7 @@ fn keyFor(
 ) !?Store.Key {
     _ = b.store orelse return null;
     b.pending = null;
-    const parent = if (b.layers.items.len > 0)
-        b.layers.items[b.layers.items.len - 1].key orelse return null
-    else
-        (try b.below()) orelse return null;
+    const parent = (try b.parentKey()) orelse return null;
     var h: Store.KeyHasher = .init(tag);
     h.core(parent, script, b.env.items);
     h.int(uid);
@@ -5409,13 +5494,10 @@ pub fn keyFetched(b: *Backend, what: []const u8) !void {
     if (b.store == null) return;
     const fetched = b.layers.pop() orelse return;
     if (fetched.shared) return b.layers.appendAssumeCapacity(fetched);
-    const parent = if (b.layers.items.len > 0)
-        b.layers.items[b.layers.items.len - 1].key
-    else
-        b.below() catch |e| {
-            b.layers.appendAssumeCapacity(fetched);
-            return e;
-        };
+    const parent = b.parentKey() catch |e| {
+        b.layers.appendAssumeCapacity(fetched);
+        return e;
+    };
     const p = parent orelse {
         b.layers.appendAssumeCapacity(fetched);
         return;
@@ -12788,6 +12870,12 @@ fn pwshStep(script: []const u8) job_mod.Step {
 /// runs there, since a mount's content is in no key.
 fn cachedConfig(arena: Allocator, tmp: *std.testing.TmpDir) !struct { cfg: Config, shared: []const u8 } {
     var cfg = try testConfig(arena, tmp);
+    const shared = try testShare(arena, tmp, &cfg);
+    return .{ .cfg = cfg, .shared = shared };
+}
+
+/// A host directory every step sees at `/shared`, writable, added to `cfg`; its path.
+pub fn testShare(arena: Allocator, tmp: *std.testing.TmpDir, cfg: *Config) ![]const u8 {
     const io = std.testing.io;
     try tmp.dir.createDirPath(io, "shared");
     try tmp.dir.createDirPath(io, "rootfs/shared");
@@ -12809,7 +12897,7 @@ fn cachedConfig(arena: Allocator, tmp: *std.testing.TmpDir) !struct { cfg: Confi
         cfg.binds,
         &.{.{ .host = shared, .at = "/shared", .read_only = false }},
     });
-    return .{ .cfg = cfg, .shared = shared };
+    return shared;
 }
 
 /// Runs `job` natively under step caching as the job whose ran marker is `ran`, and its log.
@@ -12844,7 +12932,7 @@ fn runCachedAs(
 }
 
 /// How many times a step counted itself in `shared/name`.
-fn runs(arena: Allocator, shared: []const u8, name: []const u8) usize {
+pub fn runs(arena: Allocator, shared: []const u8, name: []const u8) usize {
     const p = std.fmt.allocPrint(arena, "{s}/{s}", .{ shared, name }) catch return 0;
     const text = std.Io.Dir.cwd().readFileAlloc(std.testing.io, p, arena, .limited(1 << 16)) catch
         return 0;
@@ -13117,7 +13205,7 @@ test "native step cache: a step that runs docker runs every time, with the run's
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "builds"));
 }
 
-test "nothing is keyed above a layer with no key: what a Docker action or a mount left is in no key" {
+test "nothing is keyed above a layer with no key: what a Docker action left is in no key" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -13131,8 +13219,7 @@ test "nothing is keyed above a layer with no key: what a Docker action or a moun
     const stored: Store.Key = @splat(7);
     try b.layers.append(arena, .{ .name = "l0", .path = "/l0", .key = stored });
     try std.testing.expect(try b.keyFor(.step, "true", &.{}, 0, 0) != null);
-    // What `execIn` leaves for a Docker action's step, a JavaScript action's mount points (bound in
-    // every later step from then on) or an always-run step.
+    // What `execIn` leaves for a Docker action's step or an always-run step.
     try b.layers.append(arena, .{ .name = "L1", .path = "/L1" });
     try std.testing.expect(try b.keyFor(.step, "true", &.{}, 0, 0) == null);
     // A fetched tree on it stays the job's own: `claimKey` is never reached.
