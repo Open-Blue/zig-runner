@@ -23,6 +23,7 @@ const uuid = @import("../uuid.zig");
 const admission = @import("../admission.zig");
 const pick_mod = @import("pick.zig");
 const token_cmd = @import("../token_cmd.zig");
+const results = @import("../github/results.zig");
 
 const Allocator = std.mem.Allocator;
 const Client = client_mod.Client;
@@ -33,6 +34,13 @@ const Failure = client_mod.Failure;
 const Pace = struct {
     interval_ms: u32 = 2_000,
     max_ms: u32 = 60_000,
+
+    fn of(cfg: *const Config) Pace {
+        return .{
+            .interval_ms = cfg.gitea_fetch_interval_secs *| 1000,
+            .max_ms = cfg.gitea_fetch_interval_max_secs *| 1000,
+        };
+    }
 
     /// The wait after `streak` fetches in a row that found nothing or failed: the interval for the
     /// first, then doubling up to `max_ms`. `jitter` (any value) adds up to a fifth on top, so
@@ -482,10 +490,7 @@ pub fn pool(c: loop.Runner, n: u32, warm: anytype) !loop.Exit {
     var shared: Shared = .{
         .gpa = c.gpa,
         .client = .{ .url = cfg.gitea_url, .flavor = flavorOf(cfg), .uuid = creds.uuid, .token = creds.token },
-        .pace = .{
-            .interval_ms = cfg.gitea_fetch_interval_secs *| 1000,
-            .max_ms = cfg.gitea_fetch_interval_max_secs *| 1000,
-        },
+        .pace = .of(cfg),
     };
     shared.runners = @max(n, 1);
     if (cfg.forgejo_job_pick.len > 0) {
@@ -520,15 +525,62 @@ pub fn pool(c: loop.Runner, n: u32, warm: anytype) !loop.Exit {
 /// the operator has been told why (`c.err`), and the exit code to stop with is the answer.
 const Connected = union(enum) { ok: state_mod.State, exit: loop.Exit };
 
+/// An instance that is down, starting or busy is asked again at the fetches' pace until it answers
+/// or a stop comes: a machine that starts with its instance (after a power cut, say) must not stop
+/// for good because it was first.
 fn connect(c: loop.Runner) !Connected {
+    const pace: Pace = .of(c.cfg);
+    var unsaved: ?state_mod.State = null;
+    var unsure: u32 = 0;
+    var tries: u32 = 0;
+    while (true) {
+        var try_arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer try_arena.deinit();
+        var t = c;
+        t.arena = try_arena.allocator();
+        var refusal: Refusal = .{};
+        const e = if (connectOnce(t, c.arena, &unsaved, &refusal)) |done| return done else |e| e;
+        switch (e) {
+            error.Canceled, error.OutOfMemory => return e,
+            else => {},
+        }
+        if (refusal.what.len == 0) return e;
+        if (refusal.creates() and e != error.Rejected and !results.neverSent(e)) unsure += 1;
+        if (!refusal.passing(e) or unsure == unsure_max) return explain(c, refusal.what, e, refusal.failure);
+        if (loop.stopRequested()) return .{ .exit = .done };
+        tries += 1;
+        var jitter: [4]u8 = undefined;
+        c.io.random(&jitter);
+        const wait_ms = pace.waitMs(tries, std.mem.readInt(u32, &jitter, .little));
+        try logfmt.line(c.err, .warn, "gitea_start_retry", "what={f} url={f} err={t} http={d} message={f} try={d} retry_ms={d}", .{
+            logfmt.q(refusal.what),
+            logfmt.q(c.cfg.gitea_url),
+            e,
+            @backingInt(refusal.failure.status),
+            logfmt.q(refusal.failure.message),
+            tries,
+            wait_ms,
+        });
+        try c.err.flush();
+        try sleepOrStop(c.io, wait_ms);
+        if (loop.stopRequested()) return .{ .exit = .done };
+    }
+}
+
+/// How many registrations may go unanswered: each may have made a runner on the instance.
+const unsure_max = 5;
+
+/// `connect`, once: what the answer holds is in `keep`. `unsaved` is the registration made by a
+/// try before, for one that could not be saved.
+fn connectOnce(c: loop.Runner, keep: Allocator, unsaved: *?state_mod.State, refusal: *Refusal) !Connected {
     const cfg = c.cfg;
     const dir = try cfg.stateDir(c.arena, c.environ);
     const file = try state_mod.fileName(c.arena, cfg.name_prefix);
     const labels = try splitLabels(c.arena, cfg.labels);
     var client: Client = .{ .url = cfg.gitea_url, .flavor = flavorOf(cfg) };
-    var failure: Failure = .{};
+    const failure = &refusal.failure;
 
-    const saved = state_mod.load(c.arena, c.io, dir, file) catch |e| {
+    const saved = unsaved.* orelse state_mod.load(c.arena, c.io, dir, file) catch |e| {
         // Stopped as it starts: not a registration that cannot be read.
         if (e == error.Canceled) return error.Canceled;
         try logfmt.line(c.err, .err, "config", "what=saved_registration_unreadable path={f}/{f} err={t}", .{
@@ -539,20 +591,23 @@ fn connect(c: loop.Runner) !Connected {
     if (saved) |st| if (std.mem.eql(u8, st.url, cfg.gitea_url)) {
         client.uuid = st.uuid;
         client.token = st.token;
-        if (client.declare(c.arena, c.io, .{ .version = build_version.string, .labels = labels }, &failure)) |_| {
+        if (client.declare(c.arena, c.io, .{ .version = build_version.string, .labels = labels }, failure)) |_| {
             try c.log.say(try std.fmt.allocPrint(
                 c.arena,
                 "Gitea: runner '{s}' (id {d}) registered earlier ({s}), labels declared: {s}",
                 .{ st.name, st.id, file, cfg.labels },
             ));
-            return .{ .ok = st };
+            return .{ .ok = try dupeState(keep, st) };
         } else |e| switch (e) {
             error.Unauthenticated => try c.log.say(try std.fmt.allocPrint(
                 c.arena,
                 "Gitea: the instance no longer knows runner '{s}' ({s}): registering again",
                 .{ st.name, failure.message },
             )),
-            else => return explain(c, "declare", e, failure),
+            else => {
+                refusal.what = "declare";
+                return e;
+            },
         }
         client.uuid = "";
         client.token = "";
@@ -566,9 +621,11 @@ fn connect(c: loop.Runner) !Connected {
         });
         return .{ .exit = .config };
     }
-    var refusal: Refusal = .{};
-    const enrolled = enroll(c.arena, c.io, cfg, c.name, &refusal) catch |e| return explain(c, refusal.what, e, refusal.failure);
-    const st = enrolled.state;
+    refusal.* = .{};
+    const enrolled = try enroll(c.arena, c.io, cfg, c.name, refusal);
+    const st = try dupeState(keep, enrolled.state);
+    unsaved.* = st;
+    refusal.* = .{};
     state_mod.save(c.arena, c.io, dir, file, st) catch |e| {
         // Not fatal: the runner works, and registers again at its next start.
         var buf: [512]u8 = undefined;
@@ -580,8 +637,10 @@ fn connect(c: loop.Runner) !Connected {
     if (enrolled.created) {
         client.uuid = st.uuid;
         client.token = st.token;
-        _ = client.declare(c.arena, c.io, .{ .version = build_version.string, .labels = labels }, &failure) catch |e|
-            return explain(c, "declare", e, failure);
+        _ = client.declare(c.arena, c.io, .{ .version = build_version.string, .labels = labels }, failure) catch |e| {
+            refusal.what = "declare";
+            return e;
+        };
     }
     try c.log.say(try std.fmt.allocPrint(
         c.arena,
@@ -591,10 +650,31 @@ fn connect(c: loop.Runner) !Connected {
     return .{ .ok = st };
 }
 
-/// The call of `enroll` that failed, and what the instance said.
+fn dupeState(arena: Allocator, st: state_mod.State) Allocator.Error!state_mod.State {
+    return .{
+        .url = try arena.dupe(u8, st.url),
+        .id = st.id,
+        .uuid = try arena.dupe(u8, st.uuid),
+        .token = try arena.dupe(u8, st.token),
+        .name = try arena.dupe(u8, st.name),
+    };
+}
+
+/// The call of the start that failed, and what the instance said.
 pub const Refusal = struct {
     what: []const u8 = "",
     failure: Failure = .{},
+
+    fn creates(r: Refusal) bool {
+        return std.mem.eql(u8, r.what, "register") or std.mem.eql(u8, r.what, "create_runner");
+    }
+
+    /// Whether the call may pass later. Any 5xx to a `Declare` is one: it is asked with no token
+    /// the instance could refuse so.
+    fn passing(r: Refusal, e: anyerror) bool {
+        return r.failure.outage(e) or
+            (e == error.Rejected and std.mem.eql(u8, r.what, "declare") and r.failure.status.class() == .server_error);
+    }
 
     fn api(r: *Refusal, e: anyerror, said: token_cmd.Failure) anyerror {
         r.failure = .{ .status = said.status, .message = said.message };
@@ -1461,6 +1541,87 @@ test "an access token the forge refuses for the scope stops the pool with its wo
         try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "api-tok") == null);
         try std.testing.expectEqual(@as(usize, 0), r.server.count("Register"));
     }
+}
+
+test "an instance that is down as the pool starts is asked again, and the runner registered once" {
+    var r: Rig = undefined;
+    try r.init("gitea");
+    defer r.deinit();
+    const s = &r.server;
+    try s.reply("Register", "502 Bad Gateway", "<html>the proxy is up, the instance is not</html>");
+    try s.reply("Register", "429 Too Many Requests", "");
+    try s.reply("Register", "200 OK", forge_reg);
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"1\"}");
+    try std.testing.expectEqual(loop.Exit.done, try r.runUntil(1));
+    try std.testing.expectEqual(@as(usize, 3), s.count("Register"));
+    try std.testing.expect(s.count("FetchTask") >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "kind=gitea_start_retry what=register") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.err_out.written(), "registration-secret") == null);
+
+    // Started again, as after a power cut: the saved runner is declared until the instance answers.
+    const fetches = s.count("FetchTask");
+    try s.reply("Declare", "503 Service Unavailable", "");
+    try s.reply("Declare", "500 Internal Server Error", "{\"code\":\"unknown\",\"message\":\"update runner: db is down\"}");
+    try s.reply("Declare", "200 OK", forge_reg);
+    try std.testing.expectEqual(loop.Exit.done, try r.runUntil(fetches + 1));
+    try std.testing.expectEqual(@as(usize, 3), s.count("Declare"));
+    try std.testing.expectEqual(@as(usize, 3), s.count("Register"));
+}
+
+test "a runner Forgejo created is declared until the instance answers, and never created twice" {
+    var r: Rig = undefined;
+    try r.init("forgejo");
+    defer r.deinit();
+    const s = &r.server;
+    r.cfg.gitea_registration_token = "";
+    r.cfg.gitea_api_token = "api-tok";
+    r.cfg.gitea_scope = "org:acme";
+    // Not kept on disk either: the state directory is a link to nowhere.
+    try r.dir.dir.symLink(std.testing.io, "gone/state", "link", .{});
+    r.cfg.state_dir = try std.fs.path.join(r.arena.allocator(), &.{ r.cfg.state_dir, "link" });
+    const path = "orgs/acme/actions/runners";
+    try s.reply(path, "503 Service Unavailable", "");
+    try s.reply(path, "201 Created", "{\"id\":7,\"uuid\":\"uuid-c\",\"token\":\"runner-token-c\"}");
+    try s.reply("Declare", "503 Service Unavailable", "");
+    try s.reply("Declare", "200 OK", forge_reg);
+    try s.replyAlways("FetchTask", "200 OK", "{\"tasksVersion\":\"1\"}");
+    try std.testing.expectEqual(loop.Exit.done, try r.runUntil(1));
+    try std.testing.expectEqual(@as(usize, 2), s.count(path));
+    try std.testing.expectEqual(@as(usize, 2), s.count("Declare"));
+    try std.testing.expectEqualStrings("uuid-c", s.nth("FetchTask", 0).uuid);
+}
+
+test "registrations whose answers are lost end the start: each may have made a runner" {
+    var r: Rig = undefined;
+    try r.init("gitea");
+    defer r.deinit();
+    r.cfg.gitea_fetch_interval_secs = 0;
+    for (0..unsure_max) |_| try r.server.replyLost("Register", forge_reg);
+    try std.testing.expectEqual(loop.Exit.github, try pool(r.runner(), 1, {}));
+    try std.testing.expectEqual(@as(usize, unsure_max), r.server.count("Register"));
+}
+
+test "a stop ends the wait for an instance that is down, and a token Gitea does not know is no outage" {
+    var r: Rig = undefined;
+    try r.init("gitea");
+    defer r.deinit();
+    r.cfg.gitea_fetch_interval_secs = 60;
+    try r.server.replyAlways("Register", "503 Service Unavailable", "");
+    const Stopper = struct {
+        fn run(s: *testserver.Server) void {
+            while (s.count("Register") == 0) std.testing.io.sleep(.fromMilliseconds(5), .awake) catch return;
+            _ = loop.stop_signals.fetchAdd(1, .acq_rel);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Stopper.run, .{&r.server});
+    const code = pool(r.runner(), 1, {});
+    t.join();
+    loop.stop_signals.store(0, .release);
+    try std.testing.expectEqual(loop.Exit.done, try code);
+    try std.testing.expectEqual(@as(usize, 1), r.server.count("Register"));
+
+    try r.server.reply("Register", "500 Internal Server Error", "{\"code\":\"unknown\",\"message\":\"runner registration token not found\"}");
+    try std.testing.expectEqual(loop.Exit.github, try pool(r.runner(), 1, {}));
 }
 
 test "with no saved registration and no token the pool asks for one" {

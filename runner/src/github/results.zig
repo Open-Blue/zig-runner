@@ -266,6 +266,26 @@ fn delayWithinBudget(io: std.Io, retry: Retry, attempt: usize, asked_ms: i64, el
     return delay_ns;
 }
 
+/// Whether a request that failed with `err` had no connection to go out on, so that the other end
+/// cannot have acted on it.
+pub fn neverSent(err: anyerror) bool {
+    return switch (err) {
+        error.NameServerFailure,
+        error.TemporaryNameServerFailure,
+        error.UnknownHostName,
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.DnsFailed,
+        error.ConnectionFailed,
+        error.TlsFailed,
+        error.ProxyFailed,
+        => true,
+        else => false,
+    };
+}
+
 /// Whether a request that failed with `err` may pass when made again: the name server, the
 /// connection or the time it took, not the request (a log that changed while it went up).
 pub fn transientError(err: anyerror) bool {
@@ -299,7 +319,7 @@ pub fn transientError(err: anyerror) bool {
 
 /// 5xx and 429 pass with time; any other status is the request's own fault.
 pub fn transientStatus(status: std.http.Status) bool {
-    return status.class() == .server_error or status == .too_many_requests;
+    return status.class() == .server_error or status == .too_many_requests or status == .request_timeout;
 }
 
 fn putLog(arena: Allocator, io: std.Io, job: job_mod.Job, which: Which, blob: Blob) !Result {
