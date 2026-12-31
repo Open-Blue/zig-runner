@@ -1016,6 +1016,29 @@ test "libzstd and the Zig decoder: every bit of the small seeds flipped" {
     }
 }
 
+/// libzstd 1.6.0's fast loop over four literal streams gives a stream that runs out the bits of the
+/// one before it, and leaves bits over in another. RFC 8878 (4.2.2) calls both faulty, and so does
+/// libzstd's other loop; libzstd fixed it after 1.6.0 (facebook/zstd f6ec325857).
+fn libzstdLenient(z: *const zstd.Decompress) bool {
+    return z.long_streams and z.err.? == error.BadLiteralStream;
+}
+
+test "libzstd takes a literal stream that is not used up, the Zig decoder does not" {
+    // When libzstd refuses it too, `libzstdLenient` can go.
+    var buf = @embedFile("fuzz_corpus/zstd/text12k-wlog17.zst").*;
+    buf[883] = 0x14;
+    var in: std.Io.Reader = .fixed(&buf);
+    const c = try libzstd.Decompress.create(std.testing.allocator, &in);
+    defer c.destroy();
+    try std.testing.expectEqual(.done, zstdRead(&c.reader, &zstd_oracle_out)[0]);
+    var zin: std.Io.Reader = .fixed(&buf);
+    const z = try zstd.Decompress.create(std.testing.allocator, &zin);
+    defer z.destroy();
+    try std.testing.expectEqual(.failed, zstdRead(&z.reader, &zstd_ours_out)[0]);
+    try std.testing.expectEqual(error.BadLiteralStream, z.err.?);
+    try libzstdAgrees(&buf);
+}
+
 fn libzstdAgrees(input: []const u8) !void {
     var in: std.Io.Reader = .fixed(input);
     const c = try libzstd.Decompress.create(std.testing.allocator, &in);
@@ -1034,6 +1057,7 @@ fn libzstdAgrees(input: []const u8) !void {
     var more: [64]u8 = undefined;
     if (c.reader.readSliceShort(&more)) |_| {} else |_| {}
 
+    if (mine == .failed and theirs != .failed and libzstdLenient(z)) return;
     if (mine != theirs) {
         std.debug.print("libzstd: {s} (libzstd: {s}, Zig: {?s}), {d} input bytes\n", .{
             "the decoders end differently", @tagName(theirs), if (z.err) |e| @errorName(e) else null, input.len,
