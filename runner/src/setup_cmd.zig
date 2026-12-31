@@ -150,6 +150,12 @@ fn settingsText(arena: Allocator, name: []const u8, scope: []const u8, labels: [
 /// The most a runner's name has here: GitHub's 64 also hold the machine's name and a suffix.
 const name_max = 24;
 
+/// An address of the documentation, pasted as it is.
+fn isPlaceholder(url: []const u8) bool {
+    const page = std.mem.trimEnd(u8, url, "/");
+    return std.mem.endsWith(u8, page, "/OWNER/REPO") or std.mem.endsWith(u8, page, "/ORG");
+}
+
 /// It goes into a file's, a systemd unit's and GitHub's name as it is. `zig` is the name of the
 /// runner in `/etc/zig-runner.env`, installed by hand.
 fn validName(name: []const u8) bool {
@@ -471,6 +477,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         return @backingInt(Exit.done);
     }
     if (o.url.len == 0) return s.stop(.config, "--url is needed: your repository's page, https://github.com/OWNER/REPO", .{});
+    if (isPlaceholder(o.url)) return s.stop(.config, "{s} is the example's address: put your own repository or organization in it", .{o.url});
     const scope = try scopeOf(arena, o.url) orelse return s.stop(.config, "--url must be https://github.com/OWNER/REPO or " ++
         "https://github.com/ORG (Gitea and Forgejo: docs/gitea.md)", .{});
     if (o.token.len > 0 and !validToken(o.token)) return s.stop(.config, "--token is not a token. {s} shows one", .{try tokenPage(arena, scope)});
@@ -565,6 +572,14 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
 }
 
 const testing = std.testing;
+
+test "an address pasted from the documentation is not a repository" {
+    try testing.expect(isPlaceholder("https://github.com/OWNER/REPO"));
+    try testing.expect(isPlaceholder("https://github.com/OWNER/REPO/"));
+    try testing.expect(isPlaceholder("https://github.com/ORG"));
+    try testing.expect(!isPlaceholder("https://github.com/owner/repo"));
+    try testing.expect(!isPlaceholder("https://github.com/acme/REPO"));
+}
 
 test "setup's flags, and the scope of a page on GitHub" {
     var a: std.heap.ArenaAllocator = .init(testing.allocator);
