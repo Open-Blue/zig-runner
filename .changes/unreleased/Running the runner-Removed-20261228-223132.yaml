@@ -1,6 +1,6 @@
 component: Running the runner
 kind: Removed
-body: 'The optional Postgres mode: `DATABASE_URL`, `LOG_FLUSH_*` and `--db-check`. Job logs go to the system journal, as they do without it; the settings are ignored with a warning.'
+body: 'The optional Postgres mode: `DATABASE_URL`, `LOG_FLUSH_*` and `--db-check`. Job logs go to the system journal, as they do without it.'
 time: 2026-12-28T22:31:32.397128-05:00
 custom:
     PR: "1020"
