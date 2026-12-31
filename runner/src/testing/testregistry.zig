@@ -655,6 +655,7 @@ fn respondPush(out: *Io.Writer, status: []const u8, extra: []const u8, ct: []con
 // --- the pull's tests ---
 
 const image = @import("../native/oci/image.zig");
+const net_client = @import("../net_client.zig");
 const registry_api = @import("../native/oci/registry.zig");
 const Store = @import("../native/oci/Store.zig");
 const testing = std.testing;
@@ -856,6 +857,91 @@ fn pullStale(arena: Allocator, store: Store, ref: []const u8, ttl: u32, max_stal
     const img = try image.pull(arena, testing.allocator, testing.io, store, .{ .image = ref, .owners = false, .tag_ttl_s = ttl, .tag_max_stale_s = max_stale }, why);
     img.lock.close(testing.io);
     return img;
+}
+
+test "native oci pull: a pull that refuses local addresses takes nothing from one, nor the store's image of one, by tag or by digest" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena) };
+    const one = try tinyImage(arena, "test/img", "t", "one");
+    var server: Server = .{ .routes = one.routes };
+    try server.start();
+    defer server.stop();
+    const tag = try server.image(arena, "test/img:t");
+    const S = struct {
+        fn pull(ar: Allocator, s: Store, ref: []const u8, deny: net_client.Deny, ttl: u32) !image.Image {
+            var why: []const u8 = "";
+            const got = image.pull(ar, testing.allocator, testing.io, s, .{
+                .image = ref,
+                .owners = false,
+                .deny = deny,
+                .tag_ttl_s = ttl,
+            }, &why) catch |e| {
+                const said = std.mem.indexOf(u8, why, "is on a loopback, link-local") != null;
+                return if (e == error.AddressRefused and !said) error.TestUnexpectedResult else e;
+            };
+            got.lock.close(testing.io);
+            return got;
+        }
+    };
+    try testing.expectError(error.AddressRefused, S.pull(arena, store, tag, .local, 300));
+    try testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    const first = try S.pull(arena, store, tag, .none, 300);
+    const pinned = try std.fmt.allocPrint(arena, "{s}@{s}", .{ try server.image(arena, "test/img"), first.digest });
+    _ = try S.pull(arena, store, pinned, .none, 300);
+    const seen = server.requests.load(.acquire);
+    // Fresh, and past its time, when the stored one stands in for a registry with no answer.
+    for ([_]u32{ 300, 0 }) |ttl| for ([_][]const u8{ tag, pinned }) |ref|
+        try testing.expectError(error.AddressRefused, S.pull(arena, store, ref, .local, ttl));
+    try testing.expectEqual(seen, server.requests.load(.acquire));
+    _ = try S.pull(arena, store, tag, .none, 300);
+    _ = try S.pull(arena, store, pinned, .none, 300);
+    try testing.expectEqual(seen, server.requests.load(.acquire));
+}
+
+test "native oci pull: a record of a pull that refused local addresses serves every later pull with no request" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store: Store = .{ .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena) };
+    const one = try tinyImage(arena, "test/img", "t", "one");
+    var server: Server = .{ .routes = one.routes };
+    try server.start();
+    defer server.stop();
+    const tag = try server.image(arena, "test/img:t");
+    var why: []const u8 = "";
+    const first = try pullTag(arena, store, tag, 300, &why);
+    const pinned = try std.fmt.allocPrint(arena, "{s}@{s}", .{ try server.image(arena, "test/img"), first.digest });
+    _ = try pullTag(arena, store, pinned, 300, &why);
+    // No registry of a test is anywhere but on the loopback: the records are marked as such a pull
+    // marks them.
+    const refs = try tmp.dir.openDir(testing.io, "oci/refs", .{ .iterate = true });
+    defer refs.close(testing.io);
+    var it = refs.iterate();
+    var marked: usize = 0;
+    while (try it.next(testing.io)) |e| : (marked += 1) {
+        const text = try refs.readFileAlloc(testing.io, e.name, arena, .limited(512));
+        const line = try std.fmt.allocPrint(arena, "{s} remote", .{std.mem.trimEnd(u8, text, "\n")});
+        try refs.writeFile(testing.io, .{ .sub_path = e.name, .data = line });
+    }
+    try testing.expectEqual(@as(usize, 2), marked);
+    const seen = server.requests.load(.acquire);
+    for ([_]net_client.Deny{ .local, .none }) |deny| for ([_][]const u8{ tag, pinned }) |ref| {
+        const got = try image.pull(arena, testing.allocator, testing.io, store, .{
+            .image = ref,
+            .owners = false,
+            .deny = deny,
+            .tag_ttl_s = 300,
+        }, &why);
+        got.lock.close(testing.io);
+    };
+    try testing.expectEqual(seen, server.requests.load(.acquire));
 }
 
 test "native oci pull: a tag resolved within the TTL costs no request, one past it asks and sees a moved tag" {

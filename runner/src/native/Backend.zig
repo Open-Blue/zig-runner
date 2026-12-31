@@ -30,6 +30,7 @@ const dns_probe = @import("dns_probe.zig");
 const Store = @import("Store.zig");
 const oci = @import("oci/image.zig");
 const registry = @import("oci/registry.zig");
+const net_client = @import("../net_client.zig");
 const ImageStore = @import("oci/Store.zig");
 const http = @import("../github/http.zig");
 const docker = @import("../steps/docker.zig");
@@ -87,6 +88,8 @@ operator_rootfs: []const u8 = "",
 image_tag_ttl_s: u32 = oci.default_tag_ttl_s,
 /// `Config.add_allow_private`.
 add_allow_private: bool = false,
+/// `Config.registry_loopback`.
+registry_loopback: bool = false,
 /// `Config.add_via_proxy`.
 add_via_proxy: bool = false,
 /// `Config.provisioned_image` and `Config.provisioned_pins`.
@@ -388,6 +391,8 @@ pub const Config = struct {
     /// A Dockerfile's `ADD <url>` may fetch from private addresses (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`);
     /// loopback and link-local are always refused.
     add_allow_private: bool = false,
+    /// A job's images and registries may be on the host's loopback (`RUNNER_NATIVE_REGISTRY_LOOPBACK`).
+    registry_loopback: bool = false,
     /// An `ADD <url>` by name may go through the environment's proxy (`RUNNER_NATIVE_ADD_VIA_PROXY`).
     add_via_proxy: bool = false,
     /// How long a tag's last known digest covers a registry that cannot answer
@@ -693,6 +698,7 @@ pub fn settingsFor(
         .provisioned_image = cfg.provisioned_image,
         .image_tag_ttl_s = cfg.image_tag_ttl_secs,
         .add_allow_private = cfg.native_add_allow_private,
+        .registry_loopback = cfg.native_registry_loopback,
         .add_via_proxy = cfg.native_add_via_proxy,
         .image_tag_max_stale_s = cfg.image_tag_max_stale_secs,
         .store = try cfg.nativeStore(arena, environ),
@@ -1342,6 +1348,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .provisioned_pins = cfg.provisioned_pins,
         .image_tag_ttl_s = cfg.image_tag_ttl_s,
         .add_allow_private = cfg.add_allow_private,
+        .registry_loopback = cfg.registry_loopback,
         .add_via_proxy = cfg.add_via_proxy,
         .fetch_backoff_ms = cfg.fetch_backoff_ms,
         .fetch_attempt_limit_ms = cfg.fetch_attempt_limit_ms,
@@ -3752,7 +3759,7 @@ pub fn warm(b: *Backend, w: Warm, err_msg: *[]const u8) !Warmed {
 fn warmImage(b: *Backend, out: *Warmed, image: []const u8, provision_it: bool, as_runner: bool, err_msg: *[]const u8) !void {
     const provisionings = &b.timings.samples[@backingInt(phases.Phase.provision)];
     const before = provisionings.items.len;
-    const img = try b.fetchRootfs(image, null, provision_it, as_runner, err_msg);
+    const img = try b.fetchRootfs(image, null, .none, provision_it, as_runner, err_msg);
     out.pulled = out.pulled or img.pulled != null;
     out.image_ms += b.timings.lastMs(.image);
     if (provisionings.items.len > before) out.provision_ms += b.timings.lastMs(.provision);
@@ -5571,6 +5578,20 @@ fn envValue(b: *const Backend, name: []const u8) ?[]const u8 {
 /// runs yet.
 const pull_deadline: std.Io.Duration = .fromSeconds(30 * 60);
 
+/// What the runner does not connect to for an image or a registry that a job, its workflow or an
+/// action names. It connects from its own network. A root runner's jobs have one of their own,
+/// where loopback is the job's (a registry in its `services:` on `localhost`, which the runner does
+/// not reach), and link-local is closed to them (cloud metadata, `net.zig`): the runner goes to
+/// neither for them, whatever name or redirect leads there. The operator may open loopback.
+pub fn deniedToJob(b: *const Backend) net_client.Deny {
+    return denied(b.how.userns == .mapped, b.registry_loopback);
+}
+
+pub fn denied(root: bool, registry_loopback: bool) net_client.Deny {
+    if (!root) return .none;
+    return if (registry_loopback) .link_local else .local;
+}
+
 /// The rootfs the job's steps start from, made natively: the job's image pulled (or found in the
 /// store), and provisioned when it is the default one, as a native step of its own keyed like any
 /// other (`provision`). With the operator's rootfs (`Config.rootfs`), the provisioned default
@@ -5586,7 +5607,9 @@ fn prepareRootfs(b: *Backend, ev: *Evaluator, plan: anytype, err_msg: *[]const u
     if (ev.job.container) |jc| if (try docker.registryCredentials(ev, jc)) |c| {
         creds = .{ .username = c.user, .password = c.pass };
     };
-    const img = try b.fetchRootfs(plan.job_image, creds, plan.provision, plan.as_runner, err_msg);
+    // The default image, and a label's, are the operator's choice.
+    const deny = if (default or ev.job.container == null) .none else b.deniedToJob();
+    const img = try b.fetchRootfs(plan.job_image, creds, deny, plan.provision, plan.as_runner, err_msg);
     // `options: --user` over the image's `USER`, as `docker create` has it. (Never with the
     // provisioned image: `container_options.unsupported` refuses that job.)
     const user = b.container_opts.user orelse img.user;
@@ -5619,6 +5642,7 @@ fn fetchRootfs(
     b: *Backend,
     image: []const u8,
     creds: ?registry.Credentials,
+    deny: net_client.Deny,
     provision_it: bool,
     as_runner: bool,
     err_msg: *[]const u8,
@@ -5631,7 +5655,7 @@ fn fetchRootfs(
         _ = b.timings.since(arena, .image, t);
         return img;
     };
-    const img = b.pull(image, creds, &why) catch |e| {
+    const img = b.pullBefore(image, creds, deny, pull_deadline, true, &why) catch |e| {
         if (e == error.Canceled) return e;
         err_msg.* = try std.fmt.allocPrint(arena, "could not pull {s} natively: {s}", .{
             image,
@@ -5671,7 +5695,7 @@ fn pullProvisioned(b: *Backend, release: job_steps.ubuntu.Release, as_runner: bo
     const ref = try provisioned.reference(arena, b.provisioned_image, b.provisioned_pins, .of(release, as_runner)) orelse
         return null;
     var why: []const u8 = "";
-    const img = b.pullBefore(ref, null, provisioned_pull_deadline, false, &why) catch |e| {
+    const img = b.pullBefore(ref, null, .none, provisioned_pull_deadline, false, &why) catch |e| {
         // A cancel is not a pull that failed: no other image is pulled in its place.
         if (e == error.Canceled) return e;
         try b.notes.append(arena, try provisioned.fallbackNote(arena, ref, if (why.len > 0) why else @errorName(e)));
@@ -6440,7 +6464,7 @@ test "a musl image is told by its /lib, never through a symlink" {
 
 /// `image` pulled into the store, or found there (`oci/image.zig`), within `pull_deadline`.
 fn pull(b: *Backend, image: []const u8, creds: ?registry.Credentials, why: *[]const u8) !oci.Image {
-    return b.pullBefore(image, creds, pull_deadline, true, why);
+    return b.pullBefore(image, creds, .none, pull_deadline, true, why);
 }
 
 /// `pull` within `deadline`.
@@ -6448,6 +6472,7 @@ fn pullBefore(
     b: *Backend,
     image: []const u8,
     creds: ?registry.Credentials,
+    deny: net_client.Deny,
     deadline: std.Io.Duration,
     keep_blobs: bool,
     why: *[]const u8,
@@ -6455,6 +6480,7 @@ fn pullBefore(
     const img = try pullWithin(b.arena, b.gpa, b.io, b.store_cfg.root, .{
         .image = image,
         .creds = creds,
+        .deny = deny,
         .owners = b.how.userns == .mapped,
         .keep_blobs = keep_blobs,
         .gate = b.gate,
@@ -6479,10 +6505,18 @@ pub fn pullAt(
     image: []const u8,
     creds: ?registry.Credentials,
     tokens: ?*registry.TokenSource,
+    deny: net_client.Deny,
     tag_ttl_s: u32,
     why: *[]const u8,
 ) !oci.Image {
-    return pullWithin(arena, gpa, io, root, .{ .image = image, .creds = creds, .tokens = tokens, .owners = owners, .tag_ttl_s = tag_ttl_s }, pull_deadline, why);
+    return pullWithin(arena, gpa, io, root, .{
+        .image = image,
+        .creds = creds,
+        .tokens = tokens,
+        .deny = deny,
+        .owners = owners,
+        .tag_ttl_s = tag_ttl_s,
+    }, pull_deadline, why);
 }
 
 fn pullWithin(
@@ -6517,7 +6551,7 @@ pub fn pullImage(
         why.* = try std.fmt.allocPrint(b.arena, "it is not in the tests' images ({s})", .{b.images_dir});
         return error.ImageNotFound;
     };
-    const img = try b.pull(image, creds, why);
+    const img = try b.pullBefore(image, creds, b.deniedToJob(), pull_deadline, true, why);
     return images.fromPulled(b.arena, b.io, img.rootfs, img.digest, img.manifest) catch |e| {
         if (e != error.Canceled) why.* = "its configuration cannot be read";
         return e;
@@ -6861,6 +6895,8 @@ pub fn testConfig(arena: Allocator, tmp: *std.testing.TmpDir) !Config {
     // What `job_steps.run` asks before a job goes native: a refusal here would fail the tests'
     // jobs in "Set up job".
     if (try usable(arena, io, std.testing.allocator, cfg)) |why| return skip(required, why);
+    // Where the tests' registries are.
+    cfg.registry_loopback = true;
     return cfg;
 }
 
@@ -12390,7 +12426,7 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
         var b = try init(arena, std.testing.io, std.testing.allocator, cfg);
         defer b.deinit();
         var err_msg: []const u8 = "";
-        const got = try b.fetchRootfs(job_steps.default_image, null, true, false, &err_msg);
+        const got = try b.fetchRootfs(job_steps.default_image, null, .none, true, false, &err_msg);
         try std.testing.expect(std.mem.indexOf(u8, b.rootfs, "/oci/images/") != null);
         try std.testing.expectEqualStrings(got.rootfs, b.rootfs);
         try std.testing.expectEqualStrings("from the image\n", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fmt.allocPrint(arena, "{s}/etc/marker", .{b.rootfs}), arena, .limited(64)));
@@ -16542,6 +16578,7 @@ test "native docker api: a step's docker push sends the image its job built, by 
     );
     // On the host's loopback: a rootless runner's jobs share the host's network, a root runner's
     // have their own.
+    cfg.registry_loopback = false;
     var server: testregistry.PushRegistry = .{};
     try server.start();
     defer server.stop();
@@ -16596,6 +16633,7 @@ test "native docker api: a step's docker login, by the docker CLI; a root runner
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
     cfg.docker_api = true;
+    cfg.registry_loopback = false;
     var server: testregistry.PushRegistry = .{ .private = true };
     try server.start();
     defer server.stop();
@@ -16622,6 +16660,111 @@ test "native docker api: a step's docker login, by the docker CLI; a root runner
     }
     try expectAll(right[wrong..], &.{"HTTP 401"});
     try std.testing.expect(std.mem.indexOf(u8, right[wrong..], "Login Succeeded") == null);
+}
+
+test "a root runner reaches the host's loopback for no image of container:, services:, a docker:// step or an action, unless RUNNER_NATIVE_REGISTRY_LOOPBACK opens it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/img", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const ref = try server.image(arena, "test/img:1");
+
+    var docker_step = testStep("");
+    docker_step.action = .{ .docker = .{ .image = ref, .inputs = &.{
+        .{ .name = "entrypoint", .value = .{ .lit = "cat" } },
+        .{ .name = "args", .value = .{ .lit = "/etc/marker" } },
+    } } };
+    const write_action = testStep(try std.fmt.allocPrint(arena,
+        \\mkdir -p act
+        \\printf 'runs:\n  using: docker\n  image: docker://{s}\n  entrypoint: cat\n  args: [/etc/marker]\n' > act/action.yml
+    , .{ref}));
+    var local_action = testStep("");
+    local_action.action = .{ .uses = .{ .owner = "", .name = "", .path = "act", .ref = "", .local = true } };
+    var in_container = testJob(&.{testStep("cat /etc/marker")});
+    in_container.container = .{ .name = "", .image = .{ .lit = ref } };
+    var with_service = testJob(&.{testStep("echo ran")});
+    with_service.services = &.{.{ .name = "db", .image = .{ .lit = ref } }};
+    const cases = [_]struct { what: []const u8, job: job_mod.Job, says: []const u8 }{
+        .{ .what = "container", .job = in_container, .says = "from the image" },
+        .{ .what = "service", .job = with_service, .says = "" },
+        .{ .what = "docker step", .job = testJob(&.{docker_step}), .says = "from the image" },
+        .{ .what = "action", .job = testJob(&.{ write_action, local_action }), .says = "from the image" },
+    };
+    const root = std.os.linux.geteuid() == 0;
+    // Shut last: by then the store has the image, from the jobs that could reach it.
+    for ([_]bool{ true, false }) |open| for (cases) |c| {
+        // A rootless runner's services need what this machine may not have (`services.zig`).
+        if (!root and c.job.services.len > 0) continue;
+        cfg.registry_loopback = open;
+        const before = server.requests.load(.acquire);
+        const got = try runNativeJob(arena, cfg, c.job, .root);
+        const text = try std.mem.concat(arena, u8, &.{ got.text, got.res.runner_error orelse "" });
+        errdefer std.debug.print("{s}, open {}:\n{s}\n", .{ c.what, open, text });
+        const refused = std.mem.indexOf(u8, text, "is on a loopback, link-local or unspecified address") != null;
+        try std.testing.expectEqual(root and !open, refused);
+        if (refused) {
+            try std.testing.expect(!got.res.succeeded);
+            try expectAll(text, &.{"RUNNER_NATIVE_REGISTRY_LOOPBACK=true allows loopback"});
+            try std.testing.expectEqual(before, server.requests.load(.acquire));
+        } else try expectAll(text, &.{c.says});
+    };
+}
+
+test "native docker api: a root runner's job pulls nothing from the host's loopback, stored or not, by docker pull, FROM or COPY --from" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    const layers = try testImageLayers(arena);
+    const img = try testregistry.testImage(arena, "test/img", "1", layers, "\"PATH=/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const ref = try server.image(arena, "test/img:1");
+    const script = try std.fmt.allocPrint(arena,
+        \\export HOME=/tmp/home; mkdir -p "$HOME" /tmp/ctx; cd /tmp/ctx
+        \\if ! command -v docker >/dev/null; then echo "cli: ""none"; exit 0; fi
+        \\printf 'FROM {s}\n' > from
+        \\printf 'FROM scratch\nCOPY --from={s} /etc/marker /m\n' > copy
+        \\docker pull {s} 2>&1 && echo "pull: ""done" || echo "pull: ""refused"
+        \\for f in from copy; do
+        \\  docker build -f $f . 2>&1 && echo "$f: ""done" || echo "$f: ""refused"
+        \\done
+    , .{ ref, ref, ref });
+    const root = std.os.linux.geteuid() == 0;
+    // First with the image nowhere, then with it in the store, where another job's `container:`
+    // put it while the operator allowed that.
+    for ([_]bool{ false, true }) |stored| {
+        if (stored) {
+            var other = testJob(&.{testStep("true")});
+            other.container = .{ .name = "", .image = .{ .lit = ref } };
+            cfg.registry_loopback = true;
+            try std.testing.expect((try runNativeJob(arena, cfg, other, .root)).res.succeeded);
+        }
+        cfg.registry_loopback = false;
+        const before = server.requests.load(.acquire);
+        const got = try runNativeJob(arena, cfg, testJob(&.{testStep(script)}), .root);
+        errdefer std.debug.print("{s}\n", .{got.text});
+        try std.testing.expect(got.res.succeeded);
+        const cli = std.mem.indexOf(u8, got.text, "cli: none") == null;
+        if (!cli) return skip(false, "no docker CLI on this machine");
+        for ([_][]const u8{ "pull", "from", "copy" }) |what| {
+            const end = if (root) "refused" else "done";
+            try expectAll(got.text, &.{try std.fmt.allocPrint(arena, "{s}: {s}", .{ what, end })});
+        }
+        if (!root) continue;
+        try expectAll(got.text, &.{"is on a loopback, link-local or unspecified address"});
+        try std.testing.expectEqual(before, server.requests.load(.acquire));
+    }
 }
 
 test "native docker api: a buildx build FROM a private image has the client's docker login, through its session; the credentials reach the token service alone and stay nowhere, and a job without them is refused the image" {
@@ -16693,6 +16836,7 @@ test "native docker api: docker buildx build with the docker driver, as build-pu
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
+    cfg.registry_loopback = false;
     cfg.docker_api = true;
     cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
         \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
@@ -16805,6 +16949,7 @@ test "native docker api: docker buildx with setup-buildx-action's default docker
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
+    cfg.registry_loopback = false;
     cfg.docker_api = true;
     cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
         \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
@@ -17109,6 +17254,7 @@ test "native docker api: docker buildx build --secret: a RUN's secret mounts as 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
+    cfg.registry_loopback = false;
     cfg.docker_api = true;
     cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
         \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
