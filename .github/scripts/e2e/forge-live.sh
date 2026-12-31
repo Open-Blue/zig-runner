@@ -16,18 +16,25 @@ main() {
 	done
 	case $forge in
 	gitea)
-		image=${ZR_FORGE_IMAGE:-gitea/gitea@sha256:8967bf9deaf3c5c4adae13519436dc1b20c646ac83fe37ae810c933a1045227d}
+		digest=sha256:8967bf9deaf3c5c4adae13519436dc1b20c646ac83fe37ae810c933a1045227d
+		images=("gitea/gitea@$digest" "docker.gitea.com/gitea@$digest" "ghcr.io/go-gitea/gitea@$digest")
 		cli=gitea prefix=GITEA
 		default_actions=self
 		;;
 	forgejo)
-		image=${ZR_FORGE_IMAGE:-data.forgejo.org/forgejo/forgejo@sha256:c0fddfc04075e4198cc8e075fe6a1182984a5a7d5951c3a3c39b7fba2f10fbce}
+		digest=sha256:c0fddfc04075e4198cc8e075fe6a1182984a5a7d5951c3a3c39b7fba2f10fbce
+		images=("data.forgejo.org/forgejo/forgejo@$digest" "codeberg.org/forgejo/forgejo@$digest")
 		cli=forgejo prefix=FORGEJO
 		default_actions=
 		;;
 	*) echo "forge-live: --forge is gitea or forgejo" >&2 && exit 2 ;;
 	esac
-	base=${ZR_FORGE_BASE:-ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5}
+	[[ -z ${ZR_FORGE_IMAGE:-} ]] || images=("$ZR_FORGE_IMAGE")
+	digest=sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
+	bases=("ubuntu:24.04@$digest" "mirror.gcr.io/library/ubuntu@$digest" "public.ecr.aws/docker/library/ubuntu@$digest")
+	[[ -z ${ZR_FORGE_BASE:-} ]] || bases=("$ZR_FORGE_BASE")
+	digest=sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+	redis_images=("redis:8-alpine@$digest" "mirror.gcr.io/library/redis@$digest" "public.ecr.aws/docker/library/redis@$digest")
 	port=${ZR_FORGE_PORT:-3398}
 	host=${ZR_FORGE_HOST:-}
 	if [[ -z $host ]]; then
@@ -68,6 +75,13 @@ main() {
 	docker rm -f "$runner" "$instance" >/dev/null 2>&1 || true
 	docker volume rm "$store" >/dev/null 2>&1 || true
 
+	image=$("$script_dir/pull-image.sh" "${images[@]}")
+	redis=${redis_images[0]}
+	# shellcheck disable=SC2034 # redis is for forge-live-workflows.sh
+	if ((! setup_only)); then
+		base=$("$script_dir/pull-image.sh" "${bases[@]}")
+		redis=$("$script_dir/pull-image.sh" "${redis_images[@]}")
+	fi
 	docker run -d --name "$instance" --memory=1g --oom-score-adj=800 -p "$host:$port:3000" \
 		-e "${prefix}__security__INSTALL_LOCK=true" -e "${prefix}__actions__ENABLED=true" \
 		-e "${prefix}__actions__DEFAULT_ACTIONS_URL=$default_actions" -e "${prefix}__server__ROOT_URL=$url/" \

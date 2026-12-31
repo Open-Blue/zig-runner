@@ -210,11 +210,11 @@ jobs:
     runs-on: live
     services:
       cache:
-        image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+        image: @REDIS@
         ports: ["6379:6379"]
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 15
       other:
-        image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+        image: @REDIS@
         cmd: ["redis-server", "--port", "6380"]
         ports: ["6380:6380"]
     steps:
@@ -355,5 +355,5 @@ jobs:
         run: exit 3
 EOF
 		;;
-	esac | sed "s|@URL@|$url|g; s|@PREFIX@|$prefix|g"
+	esac | sed "s|@URL@|$url|g; s|@PREFIX@|$prefix|g; s|@REDIS@|$redis|g"
 }

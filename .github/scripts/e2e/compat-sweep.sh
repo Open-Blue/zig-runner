@@ -34,8 +34,13 @@ main() {
 	done
 	[[ -x $bin ]] || { echo "compat-sweep: no runner at '$bin' (--bin)" >&2 && exit 2; }
 	bin=$(realpath "$bin")
-	image=${ZR_FORGE_IMAGE:-gitea/gitea@sha256:8967bf9deaf3c5c4adae13519436dc1b20c646ac83fe37ae810c933a1045227d}
-	base=${ZR_FORGE_BASE:-ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5}
+	digest=sha256:8967bf9deaf3c5c4adae13519436dc1b20c646ac83fe37ae810c933a1045227d
+	images=("gitea/gitea@$digest" "docker.gitea.com/gitea@$digest" "ghcr.io/go-gitea/gitea@$digest")
+	[[ -z ${ZR_FORGE_IMAGE:-} ]] || images=("$ZR_FORGE_IMAGE")
+	digest=sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
+	bases=("ubuntu:24.04@$digest" "mirror.gcr.io/library/ubuntu@$digest" "public.ecr.aws/docker/library/ubuntu@$digest")
+	[[ -z ${ZR_FORGE_BASE:-} ]] || bases=("$ZR_FORGE_BASE")
+	pull=$(cd "$(dirname "$0")" && pwd)/pull-image.sh
 	port=${ZR_FORGE_PORT:-3399}
 	host=${ZR_FORGE_HOST:-$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')}
 	[[ -n $host ]] || { echo "compat-sweep: no address for the instance; set ZR_FORGE_HOST" >&2 && exit 1; }
@@ -71,6 +76,8 @@ main() {
 	docker rm -f "$runner" "$instance" >/dev/null 2>&1 || true
 	docker volume rm "$store" >/dev/null 2>&1 || true
 
+	image=$("$pull" "${images[@]}")
+	base=$("$pull" "${bases[@]}")
 	docker run -d --name "$instance" --memory=1g --oom-score-adj=800 -p "$host:$port:3000" \
 		-e GITEA__security__INSTALL_LOCK=true -e GITEA__actions__ENABLED=true \
 		-e GITEA__server__ROOT_URL="$url/" -e GITEA__server__DISABLE_SSH=true \
