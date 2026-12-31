@@ -36,7 +36,8 @@
 //! `--exclude`, a heredoc script with a `#!` line, an escape directive other than `\`, a form of
 //! `${...}` Docker does not have, a variable in `COPY --from`, and a flag on an instruction that
 //! has none here.
-//! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `MAINTAINER`) is accepted and ignored.
+//! `EXPOSE`, `VOLUME` and `STOPSIGNAL` are only config, with no key: no layer depends on them.
+//! `MAINTAINER` is ignored. A base image's own `ONBUILD` instructions run first in the stage.
 
 const std = @import("std");
 const logfmt = @import("../logfmt.zig");
@@ -44,6 +45,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const images = @import("images.zig");
 const health = @import("health.zig");
+const docker_containers = @import("docker_containers.zig");
 const layers = @import("layers.zig");
 const layer_view = @import("layer_view.zig");
 const oci_layer = @import("oci/layer.zig");
@@ -57,7 +59,7 @@ const View = layer_view.View;
 const lookup = words.lookup;
 pub const Var = words.Var;
 
-pub const Kind = enum { from, run, copy, add, env, workdir, entrypoint, cmd, arg, user, label, shell, healthcheck, ignored };
+pub const Kind = enum { from, run, copy, add, env, workdir, entrypoint, cmd, arg, user, label, shell, healthcheck, expose, volume, stopsignal, ignored };
 
 /// A heredoc's body, as `RUN <<EOF` and `COPY <<EOF /file` carry one.
 const Heredoc = struct {
@@ -160,7 +162,7 @@ pub fn parse(arena: Allocator, text: []const u8) !Parsed {
             .text = rest,
             .json = jsonForm(arena, rest) catch |e| switch (e) {
                 error.NotStrings => switch (kind) {
-                    .run, .copy, .add, .cmd, .entrypoint, .shell => return .{ .refused = .{
+                    .run, .copy, .add, .cmd, .entrypoint, .shell, .volume => return .{ .refused = .{
                         .line = first_line,
                         .why = not_strings,
                     } },
@@ -199,7 +201,7 @@ fn kindOf(word: []const u8) ?Kind {
         .{ "add", .add },                 .{ "env", .env },            .{ "workdir", .workdir },
         .{ "entrypoint", .entrypoint },   .{ "cmd", .cmd },            .{ "arg", .arg },
         .{ "user", .user },               .{ "label", .label },        .{ "shell", .shell },
-        .{ "expose", .ignored },          .{ "volume", .ignored },     .{ "stopsignal", .ignored },
+        .{ "expose", .expose },           .{ "volume", .volume },      .{ "stopsignal", .stopsignal },
         .{ "healthcheck", .healthcheck }, .{ "maintainer", .ignored },
     };
     for (known) |k| if (std.ascii.eqlIgnoreCase(word, k[0])) return k[1];
@@ -429,6 +431,18 @@ fn scanHeredocs(arena: Allocator, text: []const u8) !struct { found: []const Mar
         });
     }
     return .{ .found = found.items, .others = others };
+}
+
+/// Both lists as one set, in order, as Docker's config has it.
+fn merged(arena: Allocator, a: []const []const u8, b: []const []const u8) ![]const []const u8 {
+    var set: std.array_hash_map.String(void) = .empty;
+    for ([_][]const []const u8{ a, b }) |list| for (list) |i| try set.put(arena, i, {});
+    std.mem.sort([]const u8, set.keys(), {}, struct {
+        fn lt(_: void, l: []const u8, r: []const u8) bool {
+            return std.mem.lessThan(u8, l, r);
+        }
+    }.lt);
+    return set.keys();
 }
 
 fn put(arena: Allocator, list: *std.ArrayList(Var), name: []const u8, value: []const u8) !void {
@@ -943,7 +957,9 @@ const Planner = struct {
         if (st.cfg.workdir.len > 0) st.workdir = st.cfg.workdir;
 
         var steps: std.ArrayList(Step) = .empty;
-        for (ins[1..]) |x| {
+        const triggers = try p.onBuild(from_ins.line, st.cfg.declared.on_build);
+        st.cfg.declared.on_build = &.{};
+        for (try std.mem.concat(arena, Instruction, &.{ triggers, ins[1..] })) |x| {
             const scope = st.vars.items;
             var op: Step.Op = .none;
             var evaluated: []const u8 = x.text;
@@ -960,6 +976,27 @@ const Planner = struct {
             switch (x.kind) {
                 .from => unreachable,
                 .ignored => continue,
+                .expose => {
+                    try p.expose(&st, x, scope);
+                    continue;
+                },
+                .volume => {
+                    const ws = (try p.json(x.line, x.text)) orelse try words.fields(arena, x.text);
+                    if (ws.len == 0) return p.refuse(x.line, "`VOLUME` needs a path");
+                    for (ws) |v| {
+                        const path = try p.expand(x.line, std.mem.trim(u8, v, words.blank), scope);
+                        if (path.len == 0) return p.refuse(x.line, "`VOLUME` with an empty path");
+                        st.cfg.declared.volumes = try merged(arena, st.cfg.declared.volumes, &.{path});
+                    }
+                    continue;
+                },
+                .stopsignal => {
+                    const sig = try p.expand(x.line, x.text, scope);
+                    if (docker_containers.stopSignal(sig) == null)
+                        return p.refuseFmt(x.line, "`STOPSIGNAL {s}` is not a signal", .{sig});
+                    st.cfg.declared.stop_signal = sig;
+                    continue;
+                },
                 .arg => try p.declare(x, &st.vars, p.global.items),
                 .env, .label => {
                     var fields: std.ArrayList([]const u8) = .empty;
@@ -1107,6 +1144,44 @@ const Planner = struct {
         };
     }
 
+    /// What the base image's `ONBUILD`s add at the start of the stage.
+    fn onBuild(p: *Planner, line: u32, triggers: []const []const u8) ![]const Instruction {
+        const out = try p.arena.alloc(Instruction, triggers.len);
+        for (triggers, out) |t, *o| {
+            const text = try std.mem.concat(p.arena, u8, &.{ "FROM base\n", t });
+            const ins = switch (try parse(p.arena, text)) {
+                .ok => |ok| ok,
+                .refused => |r| return p.refuseFmt(line, "the base image's `ONBUILD {s}`: {s}", .{ t, r.why }),
+            };
+            if (ins.len != 2 or ins[1].kind == .from)
+                return p.refuseFmt(line, "the base image's `ONBUILD {s}` is not one instruction", .{t});
+            o.* = ins[1];
+            o.line = line;
+        }
+        return out;
+    }
+
+    /// `EXPOSE [[ip:]host:]port[-port][/proto] ...`: the container's ports, as Docker keeps them.
+    fn expose(p: *Planner, st: *State, ins: Instruction, scope: []const Var) !void {
+        const ws = try words.fields(p.arena, ins.text);
+        if (ws.len == 0) return p.refuse(ins.line, "`EXPOSE` needs a port");
+        // Unlike other words, a variable here may hold several.
+        for (ws) |w| for (try words.fields(p.arena, try p.expand(ins.line, w, scope))) |spec| {
+            const own = spec[if (std.mem.lastIndexOfScalar(u8, spec, ':')) |c| c + 1 else 0..];
+            const range, const proto = std.mem.cutScalar(u8, own, '/') orelse .{ own, "" };
+            const known = for ([_][]const u8{ "tcp", "udp", "sctp" }) |k| {
+                if (std.ascii.eqlIgnoreCase(proto, k)) break k;
+            } else if (proto.len == 0) "tcp" else return p.refuseFmt(ins.line, "`EXPOSE {s}`: not a protocol", .{spec});
+            const first, const last = std.mem.cutScalar(u8, range, '-') orelse .{ range, range };
+            const from = std.fmt.parseInt(u16, first, 10) catch return p.refuseFmt(ins.line, "`EXPOSE {s}`: not a port", .{spec});
+            const to = std.fmt.parseInt(u16, last, 10) catch return p.refuseFmt(ins.line, "`EXPOSE {s}`: not a port", .{spec});
+            if (to < from) return p.refuseFmt(ins.line, "`EXPOSE {s}`: not a range of ports", .{spec});
+            var ports: std.ArrayList([]const u8) = .empty;
+            for (from..@as(usize, to) + 1) |n| try ports.append(p.arena, try std.fmt.allocPrint(p.arena, "{d}/{s}", .{ n, known }));
+            st.cfg.declared.exposed = try merged(p.arena, st.cfg.declared.exposed, ports.items);
+        };
+    }
+
     fn ownPlatform(p: *Planner, platform: []const u8) bool {
         if (platform.len == 0) return true;
         const own = lookup(p.global.items, "TARGETPLATFORM") orelse return false;
@@ -1232,6 +1307,9 @@ const Planner = struct {
         var from_id: []const u8 = "";
         if (from_name) |name| {
             if (Planner.stageNamed(froms, s, name)) |d| {
+                // Found out only now: a base image's `ONBUILD` is not in the file.
+                if (!p.stages.items[d].needed)
+                    return p.refuseFmt(ins.line, "the base image's `ONBUILD COPY --from={s}` needs a stage nothing else does", .{name});
                 from = .{ .stage = @intCast(d) };
                 base_reads = try arena.dupe(u8, &p.stages.items[d].key);
                 from_id = try std.fmt.allocPrint(arena, "stage {d}", .{d});
@@ -2322,7 +2400,7 @@ test "parse: comments, directives, continuations, any case, JSON and shell forms
     try std.testing.expectEqual(Kind.run, ins[2].kind);
     try std.testing.expectEqualStrings("apk add --no-cache     curl     jq", ins[2].text);
     try std.testing.expectEqual(@as(u32, 5), ins[2].line);
-    try std.testing.expectEqual(Kind.ignored, ins[4].kind);
+    try std.testing.expectEqual(Kind.expose, ins[4].kind);
     try std.testing.expectEqualStrings("/entrypoint.sh", ins[5].json.?[0]);
     try std.testing.expect(ins[2].json == null);
 
@@ -2634,6 +2712,12 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         .{ "FROM a\nENV --unset A", "`--unset` is not native" },
         .{ "FROM a\nCMD --init x", "`--init` is not native" },
         .{ "FROM a\nWORKDIR", "needs a directory" },
+        .{ "FROM a\nEXPOSE http", "`EXPOSE http`: not a port" },
+        .{ "FROM a\nEXPOSE 80/icmp", "not a protocol" },
+        .{ "FROM a\nEXPOSE 90-80", "not a range" },
+        .{ "FROM a\nVOLUME [\"\"]", "an empty path" },
+        .{ "FROM a\nVOLUME --unset /a", "`--unset` is not native" },
+        .{ "FROM a\nSTOPSIGNAL BOGUS", "`STOPSIGNAL BOGUS` is not a signal" },
         .{ "FROM a\nWORKDIR \"/a", "never closed" },
         .{ "FROM a\nCOPY f \"/a b\"", "never closed" },
         .{ "FROM a\nCOPY <<EOF /f\n${X^}\nEOF", "the heredoc `EOF`: unsupported modifier" },
@@ -2909,6 +2993,69 @@ test "plan: LABELs in the image's config: the base's first, a later one over an 
     try std.testing.expect(p.stages[0].steps[1].op == .none);
     const other = try planOf(arena, "FROM base AS one\nARG V=2\nLABEL version=9", &f, &ctx);
     try std.testing.expect(!std.mem.eql(u8, &p.stages[0].steps[1].key, &other.stages[0].steps[1].key));
+}
+
+test "plan: EXPOSE, VOLUME and STOPSIGNAL in the image's config, with the base's, and no key of a layer changed by them" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena, .config = .{ .rootfs = "", .declared = .{
+        .exposed = &.{"443/tcp"},
+        .volumes = &.{"/base"},
+        .stop_signal = "SIGQUIT",
+    } } };
+    var ctx: Fixed = .{};
+    const p = try planOf(arena,
+        \\FROM base AS kept
+        \\FROM kept
+        \\ARG PORTS="7000-7002 81"
+        \\EXPOSE $PORTS 80/TCP 80/udp 127.0.0.1:9000:90
+        \\EXPOSE 80
+        \\VOLUME /data "/logs" $PORTS-x
+        \\VOLUME ["/a b", "/data"]
+        \\STOPSIGNAL ${NONE:-SIGINT}
+        \\RUN true
+    , &f, &ctx);
+    try std.testing.expectEqualStrings("SIGQUIT", p.stages[0].config.declared.stop_signal);
+    try std.testing.expectEqualDeep(images.Declared{
+        .exposed = &.{ "443/tcp", "7000/tcp", "7001/tcp", "7002/tcp", "80/tcp", "80/udp", "81/tcp", "90/tcp" },
+        .volumes = &.{ "/a b", "/base", "/data", "/logs", "7000-7002 81-x" },
+        .stop_signal = "SIGINT",
+    }, p.stages[1].config.declared);
+    const without = try planOf(arena, "FROM base AS kept\nFROM kept\nARG PORTS=\"7000-7002 81\"\nRUN true", &f, &ctx);
+    try std.testing.expectEqualSlices(u8, &without.stages[1].key, &p.stages[1].key);
+}
+
+test "plan: a base image's ONBUILD instructions run first, once, and one that cannot is refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena, .config = .{ .rootfs = "", .env = &.{"HOME_DIR=/app"}, .declared = .{
+        .on_build = &.{ "WORKDIR $HOME_DIR", "COPY . /app/", "RUN make \\\n  all" },
+    } } };
+    var ctx: Fixed = .{};
+    const p = try planOf(arena, "FROM base AS one\nRUN mine\nFROM one\nRUN true", &f, &ctx);
+    const steps = p.stages[0].steps;
+    try std.testing.expectEqual(@as(usize, 4), steps.len);
+    try std.testing.expectEqualStrings("/app", steps[0].op.mkdir.path);
+    try std.testing.expectEqualStrings("/app/", steps[1].op.copy.dest);
+    try std.testing.expectEqualStrings("make   all", steps[2].op.run.argv[2]);
+    try std.testing.expectEqual(@as(u32, 1), steps[2].line);
+    try std.testing.expectEqualStrings("mine", steps[3].op.run.argv[2]);
+    try std.testing.expectEqual(@as(usize, 0), p.stages[0].config.declared.on_build.len);
+    try std.testing.expectEqual(@as(usize, 1), p.stages[1].steps.len);
+    for ([_][2][]const u8{
+        .{ "ONBUILD RUN x", "the base image's `ONBUILD ONBUILD RUN x`: `ONBUILD` is not native yet" },
+        .{ "FROM x", "is not one instruction" },
+        .{ "RUN a\nRUN b", "is not one instruction" },
+        .{ "COPY --from=unused /f /f", "needs a stage nothing else does" },
+    }) |t| {
+        f.config.declared.on_build = &.{t[0]};
+        const ins = (try parse(arena, "FROM scratch AS unused\nRUN x\nFROM base")).ok;
+        const why = (try plan(arena, ins, f.bases(), &.{}, ctx.context())).refused.why;
+        errdefer std.debug.print("{s}\n", .{why});
+        try std.testing.expect(std.mem.indexOf(u8, why, t[1]) != null);
+    }
 }
 
 test "plan: HEALTHCHECK in the image's config: its options, both forms of its command, the base's kept, and NONE" {

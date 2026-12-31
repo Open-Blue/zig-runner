@@ -96,6 +96,8 @@ pub const Config = struct {
     shm_size: u64,
     /// `--stop-timeout`, in seconds: how long `docker stop` waits before it kills.
     stop_timeout: ?u32,
+    /// The `--stop-signal`, else the image's `STOPSIGNAL`, as written; "" for SIGTERM.
+    stop_signal: []const u8 = "",
     /// `--security-opt no-new-privileges`: setuid programs gain nothing. Without it they reach
     /// the job's own root, as in Docker (`sandbox.Spec.no_new_privs`).
     no_new_privs: bool = false,
@@ -207,8 +209,33 @@ pub const Port = struct {
     }
 };
 
+/// A stop signal as Docker reads one: its number, or its name in any case, `SIG` before it or not.
+pub fn stopSignal(text: []const u8) ?linux.SIG {
+    if (std.fmt.parseInt(u32, text, 10)) |n| return if (n >= 1 and n <= 64) @fromBackingInt(n) else null else |_| {}
+    const bare = if (std.ascii.startsWithIgnoreCase(text, "SIG")) text[3..] else text;
+    inline for (@typeInfo(linux.SIG).@"enum".field_names) |name|
+        if (std.ascii.eqlIgnoreCase(bare, name)) return @field(linux.SIG, name);
+    // glibc keeps the first two of the real-time signals.
+    const rt_min = 34;
+    const rt_max = 64;
+    if (std.ascii.startsWithIgnoreCase(bare, "RTMIN")) {
+        const more = offset(bare[5..], '+') orelse return null;
+        return if (more <= 15) @fromBackingInt(rt_min + more) else null;
+    }
+    if (std.ascii.startsWithIgnoreCase(bare, "RTMAX")) {
+        const less = offset(bare[5..], '-') orelse return null;
+        return if (less <= 14) @fromBackingInt(rt_max - less) else null;
+    }
+    return null;
+}
+
+fn offset(text: []const u8, sign: u8) ?u32 {
+    if (text.len == 0) return 0;
+    return if (text[0] == sign) std.fmt.parseInt(u32, text[1..], 10) catch null else null;
+}
+
 /// What signals a running container, the `Runner`'s: `.KILL` ends it and every process of it at
-/// once, `.TERM` and `.INT` warn it. False when nothing ran to be signalled.
+/// once, `.TERM` and `.INT` warn them, and any other is its first process's. False when nothing ran to be signalled.
 pub const Control = struct {
     ptr: *anyopaque,
     signalFn: *const fn (ptr: *anyopaque, sig: linux.SIG) bool,
@@ -1417,6 +1444,7 @@ fn copyConfig(a: Allocator, cfg: Config) !Config {
         .auto_remove = cfg.auto_remove,
         .shm_size = cfg.shm_size,
         .stop_timeout = cfg.stop_timeout,
+        .stop_signal = try a.dupe(u8, cfg.stop_signal),
         .no_new_privs = cfg.no_new_privs,
         .devices = cfg.devices,
         .tty = cfg.tty,
@@ -1478,6 +1506,8 @@ pub const Request = struct {
     auto_remove: bool,
     shm_size: u64,
     stop_timeout: ?u32,
+    /// The `--stop-signal`, else the image's `STOPSIGNAL`, as written; "" for SIGTERM.
+    stop_signal: []const u8 = "",
     /// `HostConfig.SecurityOpt`'s `no-new-privileges` (`container_options.noNewPrivileges`).
     no_new_privs: bool = false,
     /// `HostConfig.Devices` (`--device`) and `DeviceRequests` (`--gpus`).
@@ -1567,9 +1597,9 @@ pub fn parseCreate(a: Allocator, body: []const u8) !Parsed {
             if (v == .integer and v.integer >= 0) req.stop_timeout = std.math.lossyCast(u32, v.integer) else if (v != .null)
                 return refuse(400, "the container's StopTimeout is not a number of seconds");
         } else if (eql(key, "StopSignal")) {
-            const sig = stringOf(v) orelse "";
-            if (sig.len > 0 and !eql(sig, "SIGTERM") and !eql(sig, "TERM") and !eql(sig, "15"))
-                return try notYet(a, "a stop signal other than SIGTERM (--stop-signal)");
+            req.stop_signal = stringOf(v) orelse "";
+            if (req.stop_signal.len > 0 and stopSignal(req.stop_signal) == null)
+                return refuse(400, try std.fmt.allocPrint(a, "invalid signal: {s}", .{try clean(a, req.stop_signal)}));
         } else if (eql(key, "Tty")) {
             if (v == .bool) req.tty = v.bool else if (v != .null)
                 return refuse(400, "the container's Tty is not a boolean");
@@ -2229,6 +2259,7 @@ pub fn configFor(a: Allocator, req: Request, img: *const docker_images.Image, sh
         .auto_remove = req.auto_remove,
         .shm_size = req.shm_size,
         .stop_timeout = req.stop_timeout,
+        .stop_signal = if (req.stop_signal.len > 0) req.stop_signal else img.config.declared.stop_signal,
         .no_new_privs = req.no_new_privs,
         .devices = req.devices,
         .ports = req.ports,
@@ -2598,6 +2629,20 @@ fn signalLate(_: *anyopaque, _: linux.SIG) bool {
     if (deaf == 0) return true;
     deaf -= 1;
     return false;
+}
+
+test "stopSignal: a signal's number or name, as Docker reads STOPSIGNAL" {
+    const T = struct { []const u8, ?u32 };
+    for ([_]T{
+        .{ "SIGQUIT", 3 },    .{ "quit", 3 },        .{ "3", 3 },         .{ "SIGWINCH", 28 },
+        .{ "SIGRTMIN", 34 },  .{ "SIGRTMIN+3", 37 }, .{ "RTMAX-14", 50 }, .{ "rtmax", 64 },
+        .{ "64", 64 },        .{ "", null },         .{ "0", null },      .{ "65", null },
+        .{ "SIGNOPE", null }, .{ "SIG", null },      .{ "-1", null },     .{ "RTMIN+16", null },
+        .{ "RTMAX+1", null }, .{ "RTMAX-15", null }, .{ "+3", 3 },
+    }) |t| {
+        const got = stopSignal(t[0]);
+        try std.testing.expectEqual(t[1], if (got) |s| @as(u32, @backingInt(s)) else null);
+    }
 }
 
 test "docker api containers: a restart policy: which ends run again, Docker's pauses between them, and none once it is stopped" {

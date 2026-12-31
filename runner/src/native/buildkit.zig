@@ -2428,6 +2428,7 @@ fn copyImage(a: Allocator, img: docker_images.Image) !docker_images.Image {
     out.config.user = try a.dupe(u8, img.config.user);
     out.config.labels = try docker_images.dupeLabels(a, img.config.labels);
     out.config.healthcheck = if (img.config.healthcheck) |h| try h.dupe(a) else null;
+    out.config.declared = try img.config.declared.dupe(a);
     out.lowers = try dupeAll(a, img.lowers);
     out.base = try a.dupe(u8, img.base);
     const ms = try a.alloc(docker_images.Material, img.materials.len);

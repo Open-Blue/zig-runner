@@ -30,4 +30,9 @@ EOF
 COPY <<'EOF' /raw
 a\tb "$X"
 EOF
+ENV PORTS="7000-7002 81"
+EXPOSE $PORTS 80/TCP 80/udp 127.0.0.1:9000:90
+VOLUME /data "/logs" $PORTS-x
+VOLUME ["/a b", "/data"]
+STOPSIGNAL ${NONE:-SIGINT}
 USER "nobody"

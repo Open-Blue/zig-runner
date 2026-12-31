@@ -27,12 +27,13 @@ If you ask for something that is missing, the command fails and names it:
 |---|---|---|
 | `docker build`, `buildx build`, `docker/build-push-action` | Several stages, build arguments, `--secret`, `RUN --mount=type=cache`, `--load`, `--push`, provenance | [Other platforms](#other-platforms), `--pull`, `--ssh`, `--sbom`, `--build-context`, `--output type=local` or `tar`, `RUN --mount` of `bind`, `tmpfs` or `ssh` |
 | `docker/setup-buildx-action` | Its default settings | A BuildKit config that changes the build, such as a registry mirror |
-| `docker run`, `exec`, `logs`, `ps`, `stop`, `inspect` | `-d`, `-e`, `-t`, `-u`, `-v`, `-p`, `--network NAME`, `--restart`, health checks | `run -i`, `--privileged`, `--cap-add`, `--network host` or `none`, `--memory`, `--cpus`, `--tmpfs`, `--add-host` |
+| `docker run`, `exec`, `logs`, `ps`, `stop`, `inspect` | `-d`, `-e`, `-t`, `-u`, `-v`, `-p`, `--network NAME`, `--restart`, `--stop-signal`, health checks | `run -i`, `--privileged`, `--cap-add`, `--network host` or `none`, `--memory`, `--cpus`, `--tmpfs`, `--add-host` |
 | `docker compose` | `build`, `up` (also `-d`, `--wait`), `ps`, `logs`, `exec`, `stop`, `down` | `run`, `restart`, `cp`, and any option in the row above |
 | `docker pull`, `push`, `tag`, `save`, `images` | By tag, with your login | A pull by digest, `docker load` of a saved image, `docker import` |
 | `docker cp`, `top`, `stats`, `restart`, `pause` | | All of them |
 
-The runner reads the Dockerfile itself. It refuses `ONBUILD`, `COPY --parents`, `COPY --exclude`,
+The runner reads the Dockerfile itself. It runs a base image's `ONBUILD`
+instructions. It refuses `ONBUILD` in the file itself, `COPY --parents`, `COPY --exclude`,
 `ADD` of a git repository or of an xz or bzip2 archive, and heredoc scripts that start with `#!`. As in
 Docker, `COPY --from` takes no variable: name a stage with `FROM` and copy from that.
 

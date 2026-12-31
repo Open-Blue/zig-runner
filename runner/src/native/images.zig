@@ -30,6 +30,7 @@ pub const Image = struct {
     /// `user`, `uid`, `user:group` or `uid:gid`, as the image's `USER`; "" for root.
     user: []const u8 = "",
     healthcheck: ?health.ImageCheck = null,
+    declared: Declared = .{},
     /// The image's `LABEL`s, each name once.
     labels: []const Label = &.{},
     /// `sha256:...`, when the configuration says which digest it was pulled as.
@@ -38,6 +39,56 @@ pub const Image = struct {
     /// image is, config and layers. A tag moved, or an index that changed for another platform,
     /// is told apart by this and not by the reference (or by `digest`, an index's).
     manifest: ?[]const u8 = null,
+};
+
+/// What an image says of itself that its own filesystem and program do not depend on.
+pub const Declared = struct {
+    /// `EXPOSE`: `80/tcp`, each once.
+    exposed: []const []const u8 = &.{},
+    /// `VOLUME`, each once.
+    volumes: []const []const u8 = &.{},
+    /// `STOPSIGNAL` as written, or "" for SIGTERM.
+    stop_signal: []const u8 = "",
+    /// `ONBUILD`: the instructions a build from the image starts with.
+    on_build: []const []const u8 = &.{},
+
+    pub fn dupe(d: Declared, a: Allocator) Allocator.Error!Declared {
+        return .{
+            .exposed = try dupeAll(a, d.exposed),
+            .volumes = try dupeAll(a, d.volumes),
+            .stop_signal = try a.dupe(u8, d.stop_signal),
+            .on_build = try dupeAll(a, d.on_build),
+        };
+    }
+
+    fn dupeAll(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+        const out = try a.alloc([]const u8, items.len);
+        for (items, out) |i, *o| o.* = try a.dupe(u8, i);
+        return out;
+    }
+
+    /// Into an image's `Config`, being written: only what it has, sets as Docker writes them.
+    pub fn write(d: Declared, js: *std.json.Stringify) !void {
+        for ([_][]const u8{ "ExposedPorts", "Volumes" }, [_][]const []const u8{ d.exposed, d.volumes }) |name, set| {
+            if (set.len == 0) continue;
+            try js.objectField(name);
+            try js.beginObject();
+            for (set) |item| {
+                try js.objectField(item);
+                try js.beginObject();
+                try js.endObject();
+            }
+            try js.endObject();
+        }
+        if (d.stop_signal.len > 0) {
+            try js.objectField("StopSignal");
+            try js.write(d.stop_signal);
+        }
+        if (d.on_build.len > 0) {
+            try js.objectField("OnBuild");
+            try js.write(d.on_build);
+        }
+    }
 };
 
 /// A `LABEL` of an image: its config's `Labels`, a JSON object of strings.
@@ -146,6 +197,12 @@ pub fn parseConfig(arena: Allocator, text: []const u8) !Image {
                 try labels.append(arena, .{ .name = e.key_ptr.*, .value = e.value_ptr.string });
             image.labels = labels.items;
         };
+        image.declared = .{
+            .exposed = try keys(arena, c.object.get("ExposedPorts")),
+            .volumes = try keys(arena, c.object.get("Volumes")),
+            .stop_signal = string(c.object.get("StopSignal")),
+            .on_build = try strings(arena, c.object.get("OnBuild")),
+        };
         if (c.object.get("Healthcheck")) |h| if (h == .object) {
             image.healthcheck = .{
                 .test_cmd = try strings(arena, h.object.get("Test")),
@@ -164,6 +221,12 @@ pub fn parseConfig(arena: Allocator, text: []const u8) !Image {
         };
     };
     return image;
+}
+
+/// A set as Go writes one: an object of empty objects.
+fn keys(arena: Allocator, v: ?std.json.Value) ![]const []const u8 {
+    const set = v orelse return &.{};
+    return if (set == .object) arena.dupe([]const u8, set.object.keys()) else &.{};
 }
 
 fn strings(arena: Allocator, v: ?std.json.Value) ![]const []const u8 {
@@ -380,9 +443,16 @@ test "an image's configuration, from docker image inspect or an OCI configuratio
         \\{"Id":"sha256:1","RepoDigests":["redis@sha256:abc"],"Config":{"User":"redis",
         \\"Env":["PATH=/usr/local/bin:/usr/bin"],"Entrypoint":["docker-entrypoint.sh"],
         \\"Cmd":["redis-server"],"WorkingDir":"/data","Healthcheck":{"Test":["CMD-SHELL",
-        \\"redis-cli ping"],"Interval":2000000000,"StartInterval":500000000,"Retries":4}}}
+        \\"redis-cli ping"],"Interval":2000000000,"StartInterval":500000000,"Retries":4},
+        \\"ExposedPorts":{"6379/tcp":{}},"Volumes":{"/data":{}},"StopSignal":"SIGINT","OnBuild":["RUN x"]}}
     ;
     const img = try parseConfig(arena, inspect);
+    try std.testing.expectEqualDeep(Declared{
+        .exposed = &.{"6379/tcp"},
+        .volumes = &.{"/data"},
+        .stop_signal = "SIGINT",
+        .on_build = &.{"RUN x"},
+    }, img.declared);
     try std.testing.expectEqualStrings("docker-entrypoint.sh", img.entrypoint[0]);
     try std.testing.expectEqualStrings("redis-server", img.cmd[0]);
     try std.testing.expectEqualStrings("/data", img.workdir);
