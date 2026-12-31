@@ -737,8 +737,8 @@ const open_tries = 256;
 const open_spins = 16;
 const open_wait_ns = 1 * std.time.ns_per_ms;
 
-/// Opens `path` under `root`, resolved inside it (see the file's comment). A file descriptor, or
-/// the errno.
+/// Opens `path` under `root`, resolved inside it (see the file's comment), never waiting for the
+/// other end of a pipe that a step put there. A file descriptor, or the errno.
 pub fn openIn(
     root: linux.fd_t,
     path: [*:0]const u8,
@@ -748,6 +748,7 @@ pub fn openIn(
 ) union(enum) { fd: linux.fd_t, err: linux.E } {
     var o = flags;
     o.CLOEXEC = true;
+    if (!o.PATH) o.NONBLOCK = true;
     var how: OpenHow = .{
         .flags = @as(u32, @bitCast(o)),
         .mode = mode,
@@ -1327,9 +1328,12 @@ const KeptStep = struct {
             }
         }
         s.warning.drop();
-        if (s.cgroup) |c| c.kill() else _ = linux.kill(s.pid, .KILL);
         // Reaped above already when its program ended in a sandbox it entered.
-        const st = if (s.cgroup != null and status != null) status.? else waitFor(s.pid);
+        const reaped = s.cgroup != null and status != null;
+        // By its pid too, and first: a stop can come before it has joined its cgroup.
+        if (!reaped) _ = linux.kill(s.pid, .KILL);
+        if (s.cgroup) |c| c.kill();
+        const st = if (reaped) status.? else waitFor(s.pid);
         s.finishOutput();
         return status orelse st;
     }
@@ -1355,9 +1359,16 @@ const KeptStep = struct {
         return true;
     }
 
-    /// The rest of the output, once nothing is left to write to it.
+    /// The rest of the output, once the step's processes are gone. A process an earlier step left
+    /// can hold the pipe open, or write to it, so not past `drain_ms`.
     fn finishOutput(s: *KeptStep) void {
-        while (s.output >= 0) if (!passOn(s.output, 1)) s.closeOutput();
+        const until = nowMs() + drain_ms;
+        while (s.output >= 0) {
+            var fds = [_]linux.pollfd{.{ .fd = s.output, .events = linux.POLL.IN, .revents = 0 }};
+            const n = linux.poll(&fds, fds.len, std.math.lossyCast(i32, until -| nowMs()));
+            if (linux.errno(n) == .INTR) continue;
+            if (n == 0 or !passOn(s.output, 1) or nowMs() >= until) s.closeOutput();
+        }
     }
 
     fn closeOutput(s: *KeptStep) void {
@@ -1381,14 +1392,22 @@ fn waitFor(pid: linux.pid_t) u32 {
 }
 
 /// What the pipe `from` holds moved to `to` (`splice`: not copied through the helper). False at its
-/// end, or once nobody reads `to`.
+/// end, or once nobody reads `to`. No wait for more, which another reader of `from` (a process of
+/// the job's can open it) may have taken, but one for room in `to`.
 fn passOn(from: linux.fd_t, to: linux.fd_t) bool {
     const splice_f_move = 1;
+    const splice_f_nonblock = 2;
     while (true) {
-        const n = linux.syscall6(.splice, fdArg(from), 0, fdArg(to), 0, 1 << 20, splice_f_move);
+        const flags = splice_f_move | splice_f_nonblock;
+        const n = linux.syscall6(.splice, fdArg(from), 0, fdArg(to), 0, 1 << 20, flags);
         switch (linux.errno(n)) {
             .SUCCESS => return n > 0,
             .INTR => {},
+            .AGAIN => {
+                var room = [_]linux.pollfd{.{ .fd = to, .events = linux.POLL.OUT, .revents = 0 }};
+                _ = linux.poll(&room, room.len, 100);
+                return true;
+            },
             else => return false,
         }
     }
@@ -1411,6 +1430,8 @@ fn holdKept(marks: *phases.Helper, pid: linux.pid_t, code: u8, output_in: linux.
     check("make a pipe", linux.pipe2(&sink, .{ .CLOEXEC = true }));
     for ([_]linux.fd_t{ 1, 2 }) |fd| _ = linux.dup2(sink[1], fd);
     var output = output_in;
+    // A process of the job's can open the pipe too, and take what `poll` saw.
+    _ = linux.fcntl(output, linux.F.SETFL, linux.SOCK.NONBLOCK);
     var scrap: [64 * 1024]u8 = undefined;
     while (true) {
         var fds = [_]linux.pollfd{
@@ -1421,7 +1442,7 @@ fn holdKept(marks: *phases.Helper, pid: linux.pid_t, code: u8, output_in: linux.
         if (fds[0].revents != 0) break;
         if (fds[1].revents != 0) {
             const n = linux.read(output, &scrap, scrap.len);
-            if (linux.errno(n) == .INTR) continue;
+            if (linux.errno(n) == .INTR or linux.errno(n) == .AGAIN) continue;
             if (linux.errno(n) != .SUCCESS or n == 0) {
                 _ = linux.close(output);
                 output = -1;
@@ -2004,9 +2025,15 @@ fn openTrees(arena: Allocator, spec: Spec) []const linux.fd_t {
 }
 
 fn isDir(fd: linux.fd_t) bool {
+    return kindOf(fd) == linux.S.IFDIR;
+}
+
+/// What `fd` is (`S.IFMT`), or 0 when the kernel does not say.
+fn kindOf(fd: linux.fd_t) u32 {
     var st: linux.Statx = undefined;
-    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return false;
-    return st.mode & linux.S.IFMT == linux.S.IFDIR;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS)
+        return 0;
+    return st.mode & linux.S.IFMT;
 }
 
 /// A tree bind's mount point: a directory, or an empty file for a file's bind, made with its
@@ -2634,6 +2661,28 @@ test "native.sandbox: a kept sandbox's PID 1 and its helper never differ on whet
         try std.testing.expectEqual(helper_first, told);
         try std.testing.expectEqual(told, said orelse step.stay());
     }
+}
+
+test "a step stopped before it joined its cgroup is killed, and its output, held open, ends" {
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .CLOEXEC = true };
+    const devnull = checked("open /dev/null", linux.open("/dev/null", flags, 0));
+    defer _ = linux.close(devnull);
+    var output: [2]linux.fd_t = undefined;
+    check("make a pipe", linux.pipe2(&output, .{ .CLOEXEC = true }));
+    defer _ = linux.close(output[1]);
+    const pid = checked("fork", linux.fork());
+    if (pid == 0) {
+        _ = linux.nanosleep(&.{ .sec = 20, .nsec = 0 }, null);
+        linux.exit_group(0);
+    }
+    var step: KeptStep = .{
+        .pid = pid,
+        .output = output[0],
+        .cgroup = .{ .procs = -1, .end = devnull },
+        .warning = .init(null),
+    };
+    try std.testing.expectEqual(@as(u8, 128 + 9), codeOf(step.supervise(&.{0})));
+    try std.testing.expectEqual(@as(linux.fd_t, -1), step.output);
 }
 
 test "a signal waits for a step's own PID 1 to handle it, and goes on once it does" {
@@ -4061,7 +4110,8 @@ fn removeIn(arena: Allocator, root: linux.fd_t, path: []const u8) void {
 }
 
 /// Opens `path` in the overlay for writing, made if missing (emptied when `truncate`), its
-/// missing parents made root's with mode 0755; never through a symlink at its end.
+/// missing parents made root's with mode 0755; never through a symlink at its end, and never
+/// anything but a regular file.
 fn createIn(
     arena: Allocator,
     root: linux.fd_t,
@@ -4076,15 +4126,26 @@ fn createIn(
         defer _ = linux.close(parent);
         _ = linux.mkdirat(parent, z(arena, rel[i..slash]), 0o755);
     }
-    return switch (openIn(root, z(arena, rel), .{
+    const fd = switch (openIn(root, z(arena, rel), .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .TRUNC = truncate,
         .NOFOLLOW = true,
     }, mode, 0)) {
         .fd => |fd| fd,
-        .err => |e| fatal("write a file for the step", @backingInt(e)),
+        // A pipe nobody reads, or a socket.
+        .err => |e| if (e == .NXIO)
+            notRegular(arena, path)
+        else
+            fatal("write a file for the step", @backingInt(e)),
     };
+    if (kindOf(fd) != linux.S.IFREG) notRegular(arena, path);
+    return fd;
+}
+
+fn notRegular(arena: Allocator, path: []const u8) noreturn {
+    refused(arena, "{s} is not a regular file, as an earlier step left it, so the runner cannot " ++
+        "write it", .{path});
 }
 
 fn writeAll(fd: linux.fd_t, contents: []const u8) void {

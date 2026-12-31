@@ -206,7 +206,7 @@ fn copyTree(view: *layer_view.View, io: std.Io, dir: layer_view.Entry, to: std.I
                 try setOwner(sub.handle, "", e.uid, e.gid, e.mode, id_base);
             },
             .file => {
-                try e.parent().copyFile(e.name, to, name, io, .{});
+                try e.copy(io, to, name, e.mode);
                 try setOwner(to.handle, z, e.uid, e.gid, e.mode, id_base);
             },
             .symlink => {
