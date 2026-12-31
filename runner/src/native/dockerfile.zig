@@ -657,6 +657,8 @@ pub const Context = struct {
     /// Why the last `fetchFn` failed, when it can say (the address refused and which setting allows it).
     fetch_why: []const u8 = "",
     fetchFn: ?*const fn (self: *Context, arena: Allocator, url: []const u8) anyerror!Fetched = null,
+    /// What the file's variables may expand to (`words.Work`). A test lowers it.
+    work: words.Work = .{},
 };
 
 pub const Fetched = struct { file: []const u8, digest: [64]u8 };
@@ -701,7 +703,7 @@ pub fn planTarget(
     context: *Context,
     target: []const u8,
 ) !Planned {
-    var p: Planner = .{ .arena = arena, .bases = bases, .build_args = build_args, .context = context, .target = target };
+    var p: Planner = .{ .arena = arena, .bases = bases, .build_args = build_args, .context = context, .target = target, .work = context.work };
     const got = p.run(instructions) catch |e| switch (e) {
         error.Refused => return .{ .refused = p.refusal },
         else => return e,
@@ -717,6 +719,7 @@ const Planner = struct {
     /// The stage the image is, by its name; "" for the file's last.
     target: []const u8 = "",
     refusal: Refusal = .{ .line = 0, .why = "" },
+    work: words.Work,
     /// The ARGs before the first FROM, which only FROM sees.
     global: std.ArrayList(Var) = .empty,
     stages: std.ArrayList(Stage) = .empty,
@@ -739,9 +742,8 @@ const Planner = struct {
 
     /// One word of an instruction, as Docker's shell reads it.
     fn expand(p: *Planner, line: u32, word: []const u8, vars: []const Var) error{ Refused, OutOfMemory }![]const u8 {
-        var why: []const u8 = "";
-        return words.expand(p.arena, word, vars, .removed, &why) catch |e| switch (e) {
-            error.BadWord => p.refuseFmt(line, "failed to process `{s}`: {s}", .{ word, why }),
+        return words.expand(p.arena, word, vars, .removed, &p.work) catch |e| switch (e) {
+            error.BadWord => p.refuseFmt(line, "failed to process `{s}`: {s}", .{ word, p.work.why }),
             error.OutOfMemory => error.OutOfMemory,
         };
     }
@@ -1090,6 +1092,8 @@ const Planner = struct {
                         try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, lookup(scope, v.name).? }));
                     for (scope) |v| if (lookup(st.env.items, v.name) == null)
                         try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
+                    // Every RUN has a copy of them.
+                    for (run_env.items) |v| p.work.spend(v.len) catch return p.refuse(x.line, p.work.why);
                     const argv = try p.command(&st, run_ins);
                     // `RUN []` runs nothing: refused, as it leaves no command (and a heredoc none to be).
                     if (argv.len == 0) return p.refuse(x.line, "`RUN` with no command");
@@ -1331,9 +1335,8 @@ const Planner = struct {
             if (in_json == null and std.mem.startsWith(u8, src, "<<") and next_heredoc < ins.heredocs.len) {
                 const h = ins.heredocs[next_heredoc];
                 next_heredoc += 1;
-                var why: []const u8 = "";
-                const content = if (h.expand) words.expand(arena, h.body, scope, .kept, &why) catch |e| switch (e) {
-                    error.BadWord => return p.refuseFmt(ins.line, "the heredoc `{s}`: {s}", .{ h.name, why }),
+                const content = if (h.expand) words.expand(arena, h.body, scope, .kept, &p.work) catch |e| switch (e) {
+                    error.BadWord => return p.refuseFmt(ins.line, "the heredoc `{s}`: {s}", .{ h.name, p.work.why }),
                     error.OutOfMemory => return error.OutOfMemory,
                 } else h.body;
                 try sources.append(arena, .{ .inline_file = .{ .name = h.name, .content = content } });
@@ -2368,8 +2371,12 @@ fn planOf(arena: Allocator, text: []const u8, f: *FixedBases, c: *Fixed) !Plan {
 }
 
 fn refusedWhy(arena: Allocator, text: []const u8) ![]const u8 {
-    var f: FixedBases = .{ .arena = arena };
     var c: Fixed = .{};
+    return refusedWith(arena, text, &c);
+}
+
+fn refusedWith(arena: Allocator, text: []const u8, c: *Fixed) ![]const u8 {
+    var f: FixedBases = .{ .arena = arena };
     const parsed = try parse(arena, text);
     if (parsed == .refused) return parsed.refused.why;
     return switch (try plan(arena, parsed.ok, f.bases(), &.{}, c.context())) {
@@ -2766,6 +2773,42 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         errdefer std.debug.print("{s}\n  -> {s}\n", .{ b[0], why });
         try std.testing.expect(std.mem.indexOf(u8, why, b[1]) != null);
     }
+}
+
+test "plan: a small Dockerfile whose variables expand to too much is refused" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const Text = struct { []const u8, []const u8, usize, []const u8 };
+    const many: [2_000]u8 = @splat('a');
+    const long = "FROM a\nENV A=" ++ many ++ "\n";
+    // Less than a build may, as Valgrind takes minutes over that.
+    var ctx: Fixed = .{};
+    ctx.iface.work = .{ .left = 1 << 20 };
+    for ([_]Text{
+        .{ "FROM a\nENV A=0123456789\n", "ENV A=$A$A\n", 18, "" },
+        .{ "FROM a\nENV A=0123456789\n", "ENV A=${A//?/$A}\n", 4, "" },
+        .{ long, "", 0, "ENV B=${A//*b/}" },
+        .{ long ++ "ENV B=${A//a/", "b", 2_000, "}" },
+        .{ long, "RUN true\n", 600, "" },
+    }) |t| {
+        const why = try refusedWith(arena, try repeated(arena, t[0], t[1], t[2], t[3]), &ctx);
+        errdefer std.debug.print("{s} {s}: {s}\n", .{ t[1], t[3], why[0..@min(why.len, 200)] });
+        try std.testing.expect(std.mem.indexOf(u8, why, "expand to too much") != null);
+    }
+    // One of many instructions and long values is not.
+    var f: FixedBases = .{ .arena = arena };
+    const text = try repeated(arena, long ++ "ENV B=${A%a*} C=${A//a/b}\n", "RUN true\n", 100, "");
+    const p = try planOf(arena, text, &f, &ctx);
+    try std.testing.expectEqual(@as(usize, 102), p.stages[0].steps.len);
+}
+
+fn repeated(arena: Allocator, before: []const u8, text: []const u8, n: usize, after: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, before);
+    for (0..n) |_| try out.appendSlice(arena, text);
+    try out.appendSlice(arena, after);
+    return out.items;
 }
 
 test "plan: a RUN's cache mounts, taken off its command, in its key but never its argv" {
@@ -3955,8 +3998,8 @@ test "allocation failures: a Dockerfile parsed, substituted and planned" {
             var arena: af.Scratch = .init(a);
             defer arena.deinit();
             const vars = [_]Var{ .{ .name = "A", .value = "x" }, .{ .name = "E", .value = "" } };
-            var why: []const u8 = "";
-            _ = words.expand(arena.allocator(), text, &vars, .removed, &why) catch |e|
+            var work: words.Work = .{};
+            _ = words.expand(arena.allocator(), text, &vars, .removed, &work) catch |e|
                 if (e == error.OutOfMemory) return error.OutOfMemory;
         }
         /// Plans what parses; a Dockerfile that refuses does so with or without memory.

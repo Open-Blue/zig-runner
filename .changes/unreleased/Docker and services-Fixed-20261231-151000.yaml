@@ -3,4 +3,4 @@ kind: Fixed
 body: '`docker stop` sends an image''s `STOPSIGNAL` or `--stop-signal`, not always SIGTERM. Images keep `EXPOSE` and `VOLUME`, and a base image''s `ONBUILD` instructions run.'
 time: 2026-12-31T15:10:00.00000-05:00
 custom:
-    PR: "0"
+    PR: "1057"
