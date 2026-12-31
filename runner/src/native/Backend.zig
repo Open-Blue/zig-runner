@@ -549,7 +549,8 @@ pub const Layer = struct {
     /// Where it is, for the runner's reads (`readFile`): in the job's directory, or the store's.
     path: []const u8,
     /// The key of the state the stack up to this layer is (`keyFor`), when it is in the store:
-    /// replayed from it or published to it. Only a stored layer's key is a parent's.
+    /// replayed from it or published to it, as `run`'s (`Store.stateKey`). Only a stored layer's
+    /// key is a parent's.
     key: ?Store.Key = null,
     /// On a root runner, whether its files have the canonical ids (0 to 65535, as the job's
     /// namespace sees them: `Store.unshift`), so every step sees it through the job's ids, an
@@ -2691,6 +2692,7 @@ pub fn execScript(
             if (rerun == null) if (try x.toolDirNotHeld(data)) |dir| {
                 rerun = try std.fmt.allocPrint(arena, "its record names {s} in the tool cache, " ++
                     "a volume in no layer", .{dir});
+                b.dropReplayed();
                 continue;
             };
             const out = try x.collect(num, data);
@@ -5277,7 +5279,7 @@ fn claimKey(
     b.layers.appendAssumeCapacity(.{
         .name = name,
         .path = hit.layer.fs,
-        .key = k,
+        .key = Store.stateKey(k, hit.layer.run),
         .canonical = b.how.userns == .mapped,
     });
     if (b.pending) |p| {
@@ -5286,6 +5288,13 @@ fn claimKey(
             b.earlier_entries = @max(b.earlier_entries, n);
     }
     return .{ .key = k, .lock = lock, .hit = hit.rec };
+}
+
+/// The layer `claimKey` just took from the store off the stack again: its step is to run instead.
+/// The job holds it until it ends.
+fn dropReplayed(b: *Backend) void {
+    _ = b.layers.pop();
+    _ = b.chain.pop();
 }
 
 /// What to tell the job once a deferred layer's sync failed mid-job: the steps after it ran over a
@@ -5356,17 +5365,16 @@ fn publishTop(b: *Backend, key: Store.Key, kind: Store.Kind, rec_in: Store.Recor
         if (e != error.Sync) logfmt.warn("layer_not_published", "err={t}", .{e});
         cwd.deleteFile(b.io, link) catch |d| std.log.debug("native: {s} not removed: {s}", .{ link, @errorName(d) });
         // The key has an entry already (another job's, perhaps not yet durable, so this job could not
-        // replay it): this job's own upper stays its own layer under the key, which is derived from
-        // what made it, so its later steps are keyed and cached as if it were the stored one. Nothing
-        // else sees it, and it goes with the job's directory.
-        if (e == error.PublishLost) top.key = key;
+        // replay it). A base or a fetched tree is the same tree, so what goes on it is keyed as if it
+        // were the stored one. A step's may differ from the stored one: nothing on it is keyed.
+        if (e == error.PublishLost and kind != .step) top.key = key;
         return;
     };
     b.held.appendAssumeCapacity(layer.lock);
     b.chain.appendAssumeCapacity(layer.lock);
     b.published = true;
     const canonical = top.canonical;
-    top.* = .{ .name = name, .path = layer.fs, .key = key, .canonical = canonical };
+    top.* = .{ .name = name, .path = layer.fs, .key = Store.stateKey(key, layer.run), .canonical = canonical };
     b.earlier_entries = @max(b.earlier_entries, layer.entries);
     if (pend) |p| {
         b.remember(p);
@@ -8551,6 +8559,12 @@ test "native tool cache volume: a replayed step that points into it runs again (
     _ = try runCachedJob(arena, c.cfg, install, caches, .{ .ran = "j3" });
     _ = try runCachedJob(arena, c.cfg, install, caches, .{ .ran = "j4" });
     try std.testing.expectEqual(@as(usize, 2), runs(arena, c.shared, "install"));
+    // It runs over what the steps before it left, not over its own replayed layer.
+    const appends = testJob(&.{testStep("echo x >> seen; wc -l < seen >> /shared/seen; " ++
+        "mkdir -p $RUNNER_TOOL_CACHE/t/3 && echo $RUNNER_TOOL_CACHE/t/3 >> $GITHUB_PATH")});
+    for ([_][]const u8{ "j7", "j8" }) |ran| try expectSucceeded(try runCachedJob(arena, c.cfg, appends, caches, .{ .ran = ran }));
+    const seen = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fmt.allocPrint(arena, "{s}/seen", .{c.shared}), arena, .limited(64));
+    try std.testing.expectEqualStrings("1\n1\n", seen);
     // Without the volume, the tree is in the step's layer and comes back with its replay.
     const in_layer = testJob(&.{testStep("echo x >> /shared/layer; " ++
         "mkdir -p $RUNNER_TOOL_CACHE/t/2 && echo $RUNNER_TOOL_CACHE/t/2 >> $GITHUB_PATH")});
@@ -13354,7 +13368,7 @@ fn madeBy(io: std.Io, shared: []const u8, prefix: []const u8) usize {
     return n;
 }
 
-test "native step cache: with the deferred sync, a job that lost a key to another's pending layer keeps caching its later steps" {
+test "native step cache: with the deferred sync, a job that lost a key to another's pending layer leaves both steps for the next" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -13364,7 +13378,7 @@ test "native step cache: with the deferred sync, a job that lost a key to anothe
     const c = try cachedConfig(arena, &tmp);
     // The first step is the same in both jobs, and the other waits for its key: the first job's layer
     // is pending when it gets the lock, so it runs the step too, and its publish loses. Its second
-    // step is then keyed over its own layer, and a third run replays both from the store.
+    // step is then not stored; the first job's is, and a third run replays both from the store.
     const job = testJob(&.{ testStep("sleep 1; mktemp /shared/first.XXXXXX"), testStep("mktemp /shared/second.XXXXXX") });
     const Other = struct {
         fn run(cfg: Config, j: job_mod.Job, ok: *bool) void {
@@ -13393,6 +13407,72 @@ test "native step cache: with the deferred sync, a job that lost a key to anothe
     try std.testing.expectEqual(before_first, madeBy(io, c.shared, "first."));
     try std.testing.expectEqual(before_second, madeBy(io, c.shared, "second."));
     try std.testing.expect(std.mem.count(u8, third.text, native_reused_note) >= 2);
+}
+
+/// A step whose output differs each time it runs, one that copies it, and the check that the copy
+/// is of the tree it is in.
+const differs = "echo make-one; mktemp /shared/first.XXXXXX > made; sleep 1";
+const copies = "cp made copy; echo x >> /shared/copies";
+const compared = "cmp made copy";
+
+test "native step cache: a step is not replayed over another run's tree of the step before it, when two jobs overlap" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    const First = struct {
+        fn run(cfg: Config, ok: *bool) void {
+            var own: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer own.deinit();
+            // It keeps its first layer pending while the other job runs that step again.
+            const r = runCached(own.allocator(), cfg, testJob(&.{ testStep(differs), testStep("sleep 4") }), "j1") catch return;
+            ok.* = r.res.succeeded;
+        }
+    };
+    var first_ok = false;
+    var first = try io.concurrent(First.run, .{ c.cfg, &first_ok });
+    while (madeBy(io, c.shared, "first.") == 0) try io.sleep(.fromMilliseconds(20), .awake);
+    const second = try runCached(arena, c.cfg, testJob(&.{ testStep(differs), testStep(copies) }), "j2");
+    first.await(io);
+    try std.testing.expect(first_ok);
+    try expectSucceeded(second);
+    try std.testing.expectEqual(2, madeBy(io, c.shared, "first."));
+    const third = try runCached(arena, c.cfg, testJob(&.{ testStep(differs), testStep(copies), testStep(compared) }), "j3");
+    errdefer std.debug.print("{s}\n", .{third.text});
+    try expectSucceeded(third);
+    try std.testing.expectEqual(2, madeBy(io, c.shared, "first."));
+}
+
+test "native step cache: a step runs again once the step before it was evicted and made another tree" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = try cachedConfig(arena, &tmp);
+    const job = testJob(&.{ testStep(differs), testStep(copies) });
+    try expectSucceeded(try runCached(arena, c.cfg, job, "j1"));
+    try expectSucceeded(try runCached(arena, c.cfg, job, "j2"));
+    try std.testing.expectEqual(1, runs(arena, c.shared, "copies"));
+    var layers = try std.Io.Dir.cwd().openDir(io, try std.fmt.allocPrint(arena, "{s}/layers", .{c.cfg.store}), .{ .iterate = true });
+    defer layers.close(io);
+    var evicted: usize = 0;
+    var it = layers.iterate();
+    while (try it.next(io)) |e| {
+        const log = layers.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/log", .{e.name}), arena, .limited(1 << 16)) catch continue;
+        if (std.mem.indexOf(u8, log, "make-one\n") == null) continue;
+        Store.removeTree(arena, io, try std.fmt.allocPrint(arena, "{s}/layers/{s}", .{ c.cfg.store, e.name }));
+        evicted += 1;
+    }
+    try std.testing.expectEqual(1, evicted);
+    const after = try runCached(arena, c.cfg, testJob(&.{ testStep(differs), testStep(copies), testStep(compared) }), "j3");
+    errdefer std.debug.print("{s}\n", .{after.text});
+    try expectSucceeded(after);
+    try std.testing.expectEqual(2, runs(arena, c.shared, "copies"));
 }
 
 /// The first host id of the job's range, from "Set up job" ("ids 0-65535 are host ids N-...").
@@ -13517,9 +13597,10 @@ fn seenLines(arena: Allocator, text: []const u8) ![]const u8 {
     return out.items;
 }
 
-/// A store's layers: each key with its tree's digest as the job's own ids see it.
-fn layerDigests(arena: Allocator, store: []const u8) !std.StringArrayHashMapUnmanaged(Store.Key) {
-    var out: std.StringArrayHashMapUnmanaged(Store.Key) = .empty;
+/// The digests of a store's layers' trees as the job's own ids see them, sorted: a layer's key holds
+/// the run that made it, and is no other store's.
+fn layerDigests(arena: Allocator, store: []const u8) ![]const Store.Key {
+    var out: std.ArrayList(Store.Key) = .empty;
     const layers = try std.fmt.allocPrint(arena, "{s}/layers", .{store});
     var dir = try std.Io.Dir.cwd().openDir(std.testing.io, layers, .{ .iterate = true });
     defer dir.close(std.testing.io);
@@ -13527,9 +13608,14 @@ fn layerDigests(arena: Allocator, store: []const u8) !std.StringArrayHashMapUnma
     while (try it.next(std.testing.io)) |e| {
         const fs = try std.fmt.allocPrint(arena, "{s}/{s}/fs", .{ layers, e.name });
         const canonical_ids: Store.Ids = .{ .base = 0, .count = ids_per_slot };
-        try out.put(arena, try arena.dupe(u8, e.name), try Store.treeDigest(arena, std.testing.io, fs, .content, canonical_ids));
+        try out.append(arena, try Store.treeDigest(arena, std.testing.io, fs, .content, canonical_ids));
     }
-    return out;
+    std.mem.sort(Store.Key, out.items, {}, struct {
+        fn lt(_: void, l: Store.Key, r: Store.Key) bool {
+            return std.mem.lessThan(u8, &l, &r);
+        }
+    }.lt);
+    return out.items;
 }
 
 /// The owner on disk of the whiteout (a character device 0/0) of `name` in some layer of `store`,
@@ -13579,15 +13665,11 @@ test "root runner: an idmapped upper leaves the layers the shift does, and each 
     try expectSucceeded(second);
     try expectLines(second.text, &.{"refused-ids-and-devices"});
 
-    // The same layers, key by key, with the same digests: owners, modes, links, ACLs, capabilities.
+    // The same layers, by their digests: owners, modes, links, ACLs, capabilities.
     const via_idmap = try layerDigests(arena, idmapped.cfg.store);
     const via_shift = try layerDigests(arena, shifted.cfg.store);
-    try std.testing.expectEqual(via_shift.count(), via_idmap.count());
-    try std.testing.expect(via_idmap.count() >= 3);
-    for (via_shift.keys(), via_shift.values()) |k, d| {
-        const other = via_idmap.get(k) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualSlices(u8, &d, &other);
-    }
+    try std.testing.expect(via_idmap.len >= 3);
+    try std.testing.expectEqualDeep(via_shift, via_idmap);
     // On disk what differs is the whiteout's owner, the overlay's own mounter: the id nothing
     // owns, where the shift gives the overflow id; both digest as the overflow id.
     try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32) - 1), try whiteoutOwner(arena, idmapped.cfg.store, "w/hard"));

@@ -81,7 +81,7 @@ pub fn hex(k: Key) [2 * Sha256.digest_length]u8 {
 /// record's files and how they replay, the key's extras). Part of every base's parent
 /// (`Backend.below`), so every key: bump it with any change to those, and a runner upgraded
 /// finds none of the layers an older one left (`collect` removes them, as not whole).
-pub const store_format = "zig-runner native store 5";
+pub const store_format = "zig-runner native store 6";
 
 /// What a key is of: a job's base, a step's container (a `run:` step's exec, or a checkout's
 /// fetch), or one keyed on what a step produced.
@@ -394,7 +394,23 @@ pub const Layer = struct {
     /// How many entries (files, directories, anything; a hard link's every name) the tree held when
     /// it was published: the walk that measured its bytes counted them (`treeSize`).
     entries: u64 = 0,
+    run: Run = no_run,
 };
+
+/// Which run of its script made a step's layer: random, as two runs under one key may leave
+/// different trees. `no_run` for a base or a fetched tree, the same whenever it is made.
+pub const Run = [16]u8;
+const no_run: Run = @splat(0);
+
+/// The key of the state `run` left under `key`, for the keys of what goes on it: a layer made over
+/// one run's tree is never replayed over another's.
+pub fn stateKey(key: Key, run: Run) Key {
+    if (std.mem.eql(u8, &run, &no_run)) return key;
+    var h: KeyHasher = .plain("a run of a step");
+    h.field(&key);
+    h.field(&run);
+    return h.final();
+}
 
 /// What made a layer, which says what its record must hold: a step's file commands end with its
 /// ran marker; a base's and a checkout's fetch's are empty.
@@ -427,7 +443,7 @@ pub fn open(s: Store, arena: Allocator, io: std.Io, key: Key) !?Hit {
     };
     // Only a whole entry counts as used, so a broken one ages out.
     _ = linux.utimensat(f.handle, null, null, 0);
-    return .{ .layer = .{ .fs = try join(arena, dir, "fs"), .lock = f }, .rec = rec };
+    return .{ .layer = .{ .fs = try join(arena, dir, "fs"), .lock = f, .run = rec.run }, .rec = rec };
 }
 
 /// Marks a job's chain of stored layers (`locks`, oldest first, each held) as used, the base last
@@ -435,9 +451,8 @@ pub fn open(s: Store, arena: Allocator, io: std.Io, key: Key) !?Hit {
 ///
 /// A step's layer is a diff over its parents' (an overlay lower each), and a job reaches a layer
 /// only through every ancestor's `open` or `publish`, each earlier than its child's: left alone,
-/// the ancestors are always the older and go first. A child kept without its parent still
-/// replays (the parent's key is hashed into its own), but only after the parent has run again, so
-/// the job saves one step and pays for the rest. Each ancestor a nanosecond newer keeps the order
+/// the ancestors are always the older and go first. A step's child kept without it is never
+/// replayed again (`stateKey`), so the room it takes is lost until it is evicted too. Each ancestor a nanosecond newer keeps the order
 /// exact where the clock is coarse. Nothing here stops an eviction: only the order changes, so the
 /// cap and the disk's floor free the same bytes.
 pub fn touchChain(io: std.Io, locks: []const std.Io.File) void {
@@ -459,6 +474,8 @@ pub const Record = struct {
     /// The key's components (`key_diff.zig`), written beside the record for `key-diff`. Advisory:
     /// not in `meta`, never read to replay, so an entry without them is whole.
     components: []const u8 = "",
+    /// Set when it is read (`Layer.run`).
+    run: Run = no_run,
 };
 
 /// A step that printed more than this is not published: its replay would hold it all in memory.
@@ -537,6 +554,7 @@ const Meta = struct {
     /// Where a layer whose data was not yet synced was renamed in (`pending_line`); null once it was.
     pending: ?Epoch = null,
     kind: Kind,
+    run: Run,
     bytes: u64,
     log_len: u64,
     fc_len: u64,
@@ -551,11 +569,12 @@ const Meta = struct {
             try std.fmt.allocPrint(arena, "{s}{s} {d}\n", .{ pending_line, &e.boot, e.mnt })
         else
             "";
-        return std.fmt.allocPrint(arena, "format {s}\n{s}kind {t}\nbytes {d}\nlog {d} {s}\n" ++
+        return std.fmt.allocPrint(arena, "format {s}\n{s}kind {t}\nrun {s}\nbytes {d}\nlog {d} {s}\n" ++
             "fc {d} {s}\n", .{
             store_format,
             pending,
             m.kind,
+            &std.fmt.bytesToHex(m.run, .lower),
             m.bytes,
             m.log_len,
             &hex(m.log_sha),
@@ -568,7 +587,7 @@ const Meta = struct {
         var m: Meta = undefined;
         m.pending = null;
         var lines = std.mem.splitScalar(u8, text, '\n');
-        const want = [_][]const u8{ "format", "kind", "bytes", "log", "fc" };
+        const want = [_][]const u8{ "format", "kind", "run", "bytes", "log", "fc" };
         for (want) |name| {
             if (name[0] == 'k') if (lines.peek()) |next| if (std.mem.startsWith(u8, next, pending_line)) {
                 const id = next[pending_line.len..];
@@ -588,6 +607,9 @@ const Meta = struct {
                     try parseFile(v, &m.fc_len, &m.fc_sha);
                 } else if (!std.mem.eql(u8, v, store_format)) return error.BadMeta,
                 'k' => m.kind = std.meta.stringToEnum(Kind, v) orelse return error.BadMeta,
+                'r' => if (v.len != 2 * m.run.len) return error.BadMeta else {
+                    _ = try std.fmt.hexToBytes(&m.run, v);
+                },
                 'b' => m.bytes = try std.fmt.parseInt(u64, v, 10),
                 'l' => try parseFile(v, &m.log_len, &m.log_sha),
                 else => unreachable,
@@ -628,6 +650,7 @@ fn readEntry(s: Store, arena: Allocator, io: std.Io, dir: []const u8) !Record {
     const rec: Record = .{
         .log = try cwd.readFileAlloc(io, try join(arena, dir, "log"), arena, limit),
         .fc = try cwd.readFileAlloc(io, try join(arena, dir, "fc"), arena, limit),
+        .run = m.run,
     };
     if (rec.log.len != m.log_len or rec.fc.len != m.fc_len) return error.ShortRecord;
     var sha: Key = undefined;
@@ -857,12 +880,14 @@ fn publishStaged(
     }
     var m: Meta = .{
         .kind = kind,
+        .run = no_run,
         .bytes = undefined,
         .log_len = rec.log.len,
         .fc_len = rec.fc.len,
         .log_sha = undefined,
         .fc_sha = undefined,
     };
+    if (kind == .step) io.random(&m.run);
     Sha256.hash(rec.log, &m.log_sha, .{});
     Sha256.hash(rec.fc, &m.fc_sha, .{});
     try cwd.writeFile(io, .{ .sub_path = try join(arena, tmp, "log"), .data = rec.log });
@@ -977,7 +1002,7 @@ fn publishStaged(
     const dir = try s.layerDir(arena, key);
     // Made before the rename: an error after it would give back an upper that is no longer there,
     // the layer being published, and `errdefer` could not put it back.
-    const published: Layer = .{ .fs = try join(arena, dir, "fs"), .lock = lock.?, .entries = size.entries };
+    const published: Layer = .{ .fs = try join(arena, dir, "fs"), .lock = lock.?, .entries = size.entries, .run = m.run };
     // One rename that never replaces: a layer published meanwhile stays, and this one is not.
     const rc = linux.renameat2(
         linux.AT.FDCWD,
