@@ -342,6 +342,9 @@ pub const Decompress = struct {
     reader: Reader,
     /// Why `reader` failed, when it did.
     err: ?Error = null,
+    /// Whether the last Huffman literals were four streams of 8 bytes or more, which libzstd 1.6.0
+    /// reads without checking that each is used up (`fuzz.zig`).
+    long_streams: bool = false,
 
     phase: Phase = .frame,
     checksum: bool = false,
@@ -679,6 +682,7 @@ pub const Decompress = struct {
         } else if (!d.huffman.valid) return error.BadLiterals;
         const streams = body[used..];
         const out = d.literals[0..regenerated];
+        d.long_streams = false;
         if (format == 0) {
             try d.huffman.decode(streams, out);
         } else {
@@ -695,6 +699,7 @@ pub const Decompress = struct {
                 streams[6 + a + b ..][0..c],
                 streams[6 + a + b + c ..],
             };
+            d.long_streams = @min(a, b, c, parts[3].len) >= 8;
             for (parts, 0..) |part, i| {
                 const from = i * each;
                 const to = if (i == 3) regenerated else from + each;
