@@ -268,6 +268,8 @@ pub const Container = struct {
     /// A start is under way (`Table.beginStart`): another is refused, and its state is not yet
     /// `running`.
     starting: bool = false,
+    /// Its relayed ports are its own (`Table.takePorts`).
+    has_ports: bool = false,
     /// How many starts it has had (`beginStart`), which tells one from the next.
     start: u32 = 0,
     /// It has ended and will run again after a pause (`Table.again`). It is `running` to everyone
@@ -617,15 +619,18 @@ pub const Table = struct {
         t.runs += 1;
     }
 
-    /// A port another container running (or starting) has relayed on the job's network, which
-    /// `c`'s start would relay too: Docker's `port is already allocated`. Null when none.
-    pub fn relayedElsewhere(t: *Table, c: *const Container) ?u16 {
+    /// Takes, for `c`'s start, the ports it has relayed on the job's network: `c`'s until that
+    /// start fails (`started`) or its run ends (`finish`). One that another container has is
+    /// returned and none is taken: Docker's `port is already allocated`.
+    pub fn takePorts(t: *Table, c: *Container) ?u16 {
         t.lock();
         defer t.unlock();
         for (c.config.ports) |p| if (p.relayed()) for (t.list.items) |o| {
-            if (o == c or o.removed or (o.state != .running and !o.starting)) continue;
-            for (o.config.ports) |q| if (q.relayed() and q.host == p.host and q.proto == p.proto) return p.host;
+            if (o == c or !o.has_ports) continue;
+            for (o.config.ports) |q|
+                if (q.relayed() and q.host == p.host and q.proto == p.proto) return p.host;
         };
+        c.has_ports = true;
         return null;
     }
 
@@ -644,6 +649,7 @@ pub const Table = struct {
             t.unlock();
             return;
         }
+        c.has_ports = false;
         c.failure = c.arena.allocator().dupe(u8, why orelse "it did not start") catch "it did not start";
         t.notify();
         t.unlock();
@@ -805,6 +811,7 @@ pub const Table = struct {
     pub fn finish(t: *Table, c: *Container, code: i32, failure: []const u8, now_ms: i64) void {
         t.lock();
         c.state = .exited;
+        c.has_ports = false;
         if (c.restarting) c.restarting = false else t.endedLocked(c, code, now_ms);
         c.failure = c.arena.allocator().dupe(u8, failure) catch "";
         t.nameLocked(c);
@@ -2683,6 +2690,43 @@ const Runs = struct {
         t.runEnded();
     }
 };
+
+test "docker api containers: one of two starts at once has the port both publish" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    var t: Table = .init(testing.allocator, testing.io, root);
+    defer t.deinit();
+    const req = try parsedOk(a, "{\"Image\":\"a\",\"HostConfig\":{\"PortBindings\":" ++
+        "{\"8888/tcp\":[{\"HostPort\":\"8080\"}]}}}");
+    const img: docker_images.Image =
+        .{ .id = "sha256:0", .created_ms = 1, .config = .{}, .lowers = &.{} };
+    const cfg = try configFor(a, req, &img, "abc");
+    const one = try t.create(cfg, "one", t.newId(), 0);
+    defer t.release(one);
+    const two = try t.create(cfg, "two", t.newId(), 0);
+    defer t.release(two);
+
+    try t.beginStart(one);
+    try t.beginStart(two);
+    try testing.expectEqual(null, t.takePorts(one));
+    try testing.expectEqual(8080, t.takePorts(two));
+    t.started(two, null, "its port is taken", 0);
+
+    t.started(one, null, "its relay did not start", 0);
+    try t.beginStart(one);
+    try t.beginStart(two);
+    try testing.expectEqual(null, t.takePorts(two));
+    t.started(two, .{ .ptr = &no_process, .signalFn = Runs.signal }, null, 0);
+    try testing.expectEqual(8080, t.takePorts(one));
+    t.finish(two, 0, "", 0);
+    t.runEnded();
+    try testing.expectEqual(null, t.takePorts(one));
+    t.started(one, null, "ended here", 0);
+}
 
 test "docker api containers: one started again during a forced remove is killed too" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

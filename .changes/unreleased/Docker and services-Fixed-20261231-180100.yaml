@@ -1,0 +1,6 @@
+component: Docker and services
+kind: Fixed
+body: 'Of two containers started at once that publish the same port under another number (`-p 8080:80`), one starts. Both could be refused.'
+time: 2026-12-31T18:01:00.00000-05:00
+custom:
+    PR: "1067"
