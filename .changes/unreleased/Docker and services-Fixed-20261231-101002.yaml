@@ -1,0 +1,6 @@
+component: Docker and services
+kind: Fixed
+body: 'A `docker build` session that ends a call early resets the right stream.'
+time: 2026-12-31T10:10:02.000000-05:00
+custom:
+    PR: "1059"
