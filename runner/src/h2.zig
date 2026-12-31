@@ -1102,6 +1102,27 @@ pub fn parseMessage(bytes: []const u8, max: usize) MessageError!?struct { payloa
 
 /// The next message on `s`, in `a`; null at the stream's end.
 pub fn readMessage(s: *Stream, a: Allocator, max: usize) (Error || MessageError || error{EndOfStream})!?[]u8 {
+    const out = try a.alloc(u8, try messageLength(s, max) orelse return null);
+    try s.readAll(out);
+    return out;
+}
+
+/// `readMessage` into `buf`, whose last message it replaces.
+pub fn readMessageInto(
+    s: *Stream,
+    a: Allocator,
+    buf: *std.ArrayList(u8),
+    max: usize,
+) (Error || MessageError || error{EndOfStream})!?[]u8 {
+    const n = try messageLength(s, max) orelse return null;
+    buf.clearRetainingCapacity();
+    const out = try buf.addManyAsSlice(a, n);
+    try s.readAll(out);
+    return out;
+}
+
+/// The length of the next message, whose bytes follow; null at the stream's end.
+fn messageLength(s: *Stream, max: usize) (Error || MessageError || error{EndOfStream})!?u32 {
     var prefix: [5]u8 = undefined;
     const first = try s.read(prefix[0..1]);
     if (first == 0) return null;
@@ -1113,10 +1134,7 @@ pub fn readMessage(s: *Stream, a: Allocator, max: usize) (Error || MessageError 
         else => return error.BadMessage,
     }
     const n = std.mem.readInt(u32, prefix[1..5], .big);
-    if (n > max) return error.TooLarge;
-    const out = try a.alloc(u8, n);
-    try s.readAll(out);
-    return out;
+    return if (n > max) error.TooLarge else n;
 }
 
 /// `payload` as one message; one past a 32-bit length is `error.TooLarge`, and nothing is sent.

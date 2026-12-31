@@ -1372,6 +1372,7 @@ const Planner = struct {
         if (from == .context and paths.items.len > 0) {
             const digest = p.context.digestFn(p.context, arena, paths.items) catch |e| switch (e) {
                 error.SourceMissing => return p.refuse(ins.line, "a source of the COPY is not in the build context"),
+                error.SourceChanged => return p.refuse(ins.line, "a source of the COPY became shorter while it was read"),
                 else => return e,
             };
             reads = try arena.dupe(u8, &digest);
@@ -1708,6 +1709,7 @@ fn joinPath(arena: Allocator, dir: []const u8, name: []const u8) ![]const u8 {
 /// the entries after it). A link a source names is followed, as `COPY` follows it; one inside a
 /// directory is read, not followed. A source that is not there is `error.SourceMissing`.
 pub fn contextDigest(arena: Allocator, view: *View, sources: []const []const u8) ![64]u8 {
+    const buf = try arena.alloc(u8, 64 << 10);
     var h: KeyHasher = .plain("a build's sources");
     h.int(sources.len);
     for (sources) |src| {
@@ -1718,14 +1720,14 @@ pub fn contextDigest(arena: Allocator, view: *View, sources: []const []const u8)
             h.int(matches.len);
             for (matches) |m| {
                 h.field(m);
-                try digestEntry(arena, view, (try view.resolve(m, true)) orelse return error.SourceMissing, &h, 0);
+                try digestEntry(arena, view, (try view.resolve(m, true)) orelse return error.SourceMissing, &h, buf, 0);
             }
-        } else try digestEntry(arena, view, (try view.resolve(clean, true)) orelse return error.SourceMissing, &h, 0);
+        } else try digestEntry(arena, view, (try view.resolve(clean, true)) orelse return error.SourceMissing, &h, buf, 0);
     }
     return std.fmt.bytesToHex(h.final(), .lower);
 }
 
-fn digestEntry(arena: Allocator, view: *View, e: layer_view.Entry, h: *KeyHasher, depth: u32) !void {
+fn digestEntry(arena: Allocator, view: *View, e: layer_view.Entry, h: *KeyHasher, buf: []u8, depth: u32) !void {
     if (depth > 128) return error.ContextTooDeep;
     h.int(@backingInt(switch (e.kind) {
         .file => std.Io.File.Kind.file,
@@ -1735,17 +1737,32 @@ fn digestEntry(arena: Allocator, view: *View, e: layer_view.Entry, h: *KeyHasher
     }));
     h.int(@as(u64, e.mode) & 0o7777);
     switch (e.kind) {
-        .file => h.field(try e.parent().readFileAlloc(view.io, e.name, arena, .limited(1 << 30))),
+        .file => try digestFile(view.io, e, h, buf),
         .symlink => h.field(try view.readLink(e)),
         .dir => {
             const names = try view.names(e);
             h.int(names.len);
             for (names) |sub| {
                 h.field(sub);
-                try digestEntry(arena, view, (try view.child(e, sub)) orelse return error.SourceMissing, h, depth + 1);
+                try digestEntry(arena, view, (try view.child(e, sub)) orelse return error.SourceMissing, h, buf, depth + 1);
             }
         },
         .other => {},
+    }
+}
+
+/// `e`'s content as a field of `h`, read through `buf`.
+fn digestFile(io: std.Io, e: layer_view.Entry, h: *KeyHasher, buf: []u8) !void {
+    const f = try e.parent().openFile(io, e.name, .{});
+    defer f.close(io);
+    const size = try f.length(io);
+    h.int(size);
+    var at: u64 = 0;
+    while (at < size) {
+        const n = try f.readPositionalAll(io, buf[0..@min(buf.len, size - at)], at);
+        if (n == 0) return error.SourceChanged;
+        h.update(buf[0..n]);
+        at += n;
     }
 }
 
@@ -3286,6 +3303,32 @@ test "contextDigest: a file's content cannot pass for the entries after it" {
     const one = try contextDigest(arena, try testView(arena, &tmp, "one"), &.{"d"});
     const two = try contextDigest(arena, try testView(arena, &tmp, "two"), &.{"d"});
     try std.testing.expect(!std.mem.eql(u8, &one, &two));
+}
+
+test "contextDigest: a file is hashed in pieces, to the key its whole content always had" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try arena.alloc(u8, (1 << 20) + 7);
+    for (content, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 253);
+    try plant(&tmp, "ctx", &.{.{ "big", content }});
+    const view = try testView(arena, &tmp, "ctx");
+    const mode = (try view.resolve("big", true)).?.mode;
+    var h: KeyHasher = .plain("a build's sources");
+    h.int(1);
+    h.field("big");
+    h.int(@backingInt(std.Io.File.Kind.file));
+    h.int(mode);
+    h.field(content);
+    const want = std.fmt.bytesToHex(h.final(), .lower);
+
+    var held: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer held.deinit();
+    const got = try contextDigest(held.allocator(), view, &.{"big"});
+    try std.testing.expectEqualStrings(&want, &got);
+    try std.testing.expect(held.queryCapacity() < content.len / 4);
 }
 
 test "contextDigest walks the sources in order, a link named as a source followed, one inside not" {

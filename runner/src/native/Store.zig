@@ -136,7 +136,8 @@ pub const KeyHasher = struct {
         k.update(&b);
     }
 
-    fn update(k: *KeyHasher, b: []const u8) void {
+    /// A field's bytes in pieces, after its length (`int`).
+    pub fn update(k: *KeyHasher, b: []const u8) void {
         k.h.update(b);
         if (k.bytes) |out| out.writeAll(b) catch {};
     }

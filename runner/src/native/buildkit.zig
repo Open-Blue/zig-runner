@@ -528,16 +528,18 @@ fn diffCopy(
     defer st.release();
     var stats: std.ArrayList(Stat) = .empty;
     var copied: Copied = .{};
+    var packet: std.ArrayList(u8) = .empty;
     // The listing, to its empty STAT.
     while (true) {
-        const m = try nextPacket(a, st, why);
+        const m = try nextPacket(a, st, &packet, why);
         switch (m.kind) {
             Packet.stat => {},
             Packet.err => return fail(a, why, "the client failed to send {s}: {s}", .{ dir_name, m.data }),
             else => return fail(a, why, "the client sent {s} out of order (a packet of type {d} among the stats)", .{ dir_name, m.kind }),
         }
         if (m.stat.len == 0) break;
-        const s = Stat.parse(m.stat) catch return fail(a, why, "the client sent {s} malformed", .{dir_name});
+        const stat = try a.dupe(u8, m.stat);
+        const s = Stat.parse(stat) catch return fail(a, why, "the client sent {s} malformed", .{dir_name});
         if (!validPath(s.path)) return fail(a, why, "the client sent a path that is not one in {s}", .{dir_name});
         copied.entries += 1;
         if (copied.entries > lim.context_entries)
@@ -573,7 +575,7 @@ fn diffCopy(
         if (into == .tar) try into.tar.entry(s);
         var got: u64 = 0;
         while (true) {
-            const m = try nextPacket(a, st, why);
+            const m = try nextPacket(a, st, &packet, why);
             if (m.kind == Packet.err) return fail(a, why, "the client failed to send {s}: {s}", .{ s.path, m.data });
             if (m.kind != Packet.data or m.id != i) return fail(a, why, "the client sent {s} out of order", .{dir_name});
             if (m.data.len == 0) break;
@@ -596,7 +598,7 @@ fn diffCopy(
     try fin.uint(1, Packet.fin);
     try h2.writeMessage(st, fin.bytesWritten(), true);
     while (true) {
-        const raw = h2.readMessage(st, a, h2.max_message) catch |e| switch (e) {
+        const raw = h2.readMessageInto(st, a, &packet, h2.max_message) catch |e| switch (e) {
             error.Closed, error.Reset, error.Timeout, error.Canceled, error.OutOfMemory => |x| return x,
             else => return fail(a, why, "the client's answer to {s} is malformed", .{dir_name}),
         };
@@ -627,8 +629,9 @@ const Received = struct {
     }
 };
 
-fn nextPacket(a: Allocator, st: *h2.Stream, why: *[]const u8) FetchError!Received {
-    const maybe = h2.readMessage(st, a, h2.max_message) catch |e| switch (e) {
+/// The client's next packet, in `buf` until the one after it.
+fn nextPacket(a: Allocator, st: *h2.Stream, buf: *std.ArrayList(u8), why: *[]const u8) FetchError!Received {
+    const maybe = h2.readMessageInto(st, a, buf, h2.max_message) catch |e| switch (e) {
         error.Closed, error.Reset, error.Timeout, error.Canceled, error.OutOfMemory => |x| return x,
         else => return fail(a, why, "the client's files came malformed", .{}),
     };
@@ -3585,6 +3588,61 @@ const FakeCli = struct {
         try r.finish(a, .ok, "");
     }
 };
+
+test "buildkit: a context's files pass through one buffer, however many there are" {
+    const body: [128 << 10]u8 = @splat('x');
+    const count = 32;
+    var context: [count]@typeInfo(@FieldType(FakeCli.Files, "context")).pointer.child = undefined;
+    var names: [count][2]u8 = undefined;
+    for (&context, &names, 0..) |*f, *n, i| {
+        n.* = .{ 'f', 'A' + std.math.lossyCast(u8, i) };
+        f.* = .{ .path = n, .body = &body };
+    }
+    var files: FakeCli.Files = .{ .dockerfile = "", .context = &context };
+    defer files.deinit();
+    var cli: FakeCli = .{ .files = &files };
+    defer cli.stop();
+    var pair: [2]i32 = undefined;
+    const made = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair);
+    try testing.expectEqual(.SUCCESS, linux.errno(made));
+    cli.session_fd = pair[0];
+    cli.grpc_fd = pair[1];
+    // The runner's end is the client here: `grpc` is the connection it asks for files on.
+    cli.session_end = .{ .fd = pair[0] };
+    cli.session = .init(testing.allocator, testing.io, .server, cli.session_end.sink());
+    cli.made[1] = true;
+    cli.session.on_stream = &cli.on_session;
+    cli.grpc_end = .{ .fd = pair[1] };
+    cli.grpc = .init(testing.allocator, testing.io, .client, cli.grpc_end.sink());
+    cli.made[0] = true;
+    try cli.session.start();
+    try cli.grpc.start();
+    try cli.spawnConn(1);
+    try cli.spawnConn(0);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sum: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&.{});
+    var tar: TarWriter = .{ .a = a, .w = &sum.writer };
+    var sess: Session = .{ .uuid = "s", .methods = &.{}, .conn = &cli.grpc };
+    var why: []const u8 = "";
+    const copied = diffCopy(a, &sess, "context", &.{}, &.{}, .{ .tar = &tar }, .{}, &why) catch |e| {
+        std.debug.print("diffCopy: {s}\n", .{why});
+        return e;
+    };
+    try testing.expectEqual(@as(u64, count * body.len), copied.bytes);
+    try testing.expect(arena.queryCapacity() < 8 * body.len);
+    // Every entry whole, under its own name: the stats outlive the buffer they came in.
+    var want: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&.{});
+    var wanted: TarWriter = .{ .a = a, .w = &want.writer };
+    for (names) |n| {
+        try wanted.entry(.{ .path = &n, .mode = 0o644, .size = body.len });
+        try wanted.w.writeAll(&body);
+        try wanted.pad(body.len);
+    }
+    try testing.expectEqual(want.hasher.finalResult(), sum.hasher.finalResult());
+}
 
 /// What the build was asked, and the image it makes: built on `alpine:3.22` (pulled as
 /// `sha256:ccc...`), with its labels.
