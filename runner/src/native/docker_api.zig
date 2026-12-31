@@ -1857,7 +1857,7 @@ pub fn unpackContext(s: *Server, a: Allocator, tar_path: []const u8, dir: []cons
         // A context is files: one named `.wh.x` is one, not an image layer's whiteout.
         .whiteouts = false,
     }, &totals) catch |e| return std.fmt.allocPrint(a, "the build context is not a tar " ++
-        "this runner unpacks: {t}", .{e}) catch "out of memory";
+        "this runner unpacks: {s}", .{oci_layer.describe(e)}) catch "out of memory";
     return null;
 }
 
@@ -5538,7 +5538,7 @@ test "docker api: a real docker CLI's `docker build .`, replayed, is built" {
 test "docker api: a build refused before it starts: bad tags, options not served, a context too big, stalled or escaping" {
     var fb: FakeBuilder = .init();
     defer fb.deinit();
-    var f = try startBuilding(&fb, .{ .context_bytes = 4096, .body_idle_ms = 200 });
+    var f = try startBuilding(&fb, .{ .context_bytes = 16384, .body_idle_ms = 200 });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5559,7 +5559,7 @@ test "docker api: a build refused before it starts: bad tags, options not served
         try expectContains(r.body, c.message);
     }
     // Over the limit, by its declared length and as it arrives.
-    const big = try a.alloc(u8, 8192);
+    const big = try a.alloc(u8, 32768);
     @memset(big, 0);
     var r = try postBuild(f.path, a, "/build", big, true);
     try testing.expectEqual(413, r.status);
@@ -5571,6 +5571,11 @@ test "docker api: a build refused before it starts: bad tags, options not served
     r = try postBuild(f.path, a, "/build", try t.finish(), true);
     try testing.expectEqual(400, r.status);
     try expectContains(r.body, "PathEscapesRootfs");
+    var t2: oci_layer.TestTar = .{ .a = a };
+    const long = try oci_layer.TestTar.paxRecord(a, "path", oci_layer.repeat('n', 5000));
+    try t2.add(.{ .path = "x", .pax = long });
+    r = try postBuild(f.path, a, "/build", try t2.finish(), true);
+    try expectContains(r.body, "this runner unpacks: a path over 4095 bytes");
     // A body that stops coming.
     const stalled = try ask(f.path, "POST /build HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc", answer_ms);
     defer testing.allocator.free(stalled.text);

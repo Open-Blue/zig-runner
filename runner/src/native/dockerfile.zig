@@ -2099,7 +2099,9 @@ const Copier = struct {
             if (err == error.Canceled or (err == error.ReadFailed and read_canceled)) return error.Canceled;
             return switch (err) {
                 error.OutOfMemory => err,
-                else => c.fail("ADD of {s}: the archive could not be unpacked: {t}", .{ name, err }),
+                else => c.fail("ADD of {s}: the archive could not be unpacked: {s}", .{
+                    name, oci_layer.describe(err),
+                }),
             };
         };
         return true;

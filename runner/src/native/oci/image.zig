@@ -618,7 +618,7 @@ const Unpack = struct {
                     return room;
                 };
                 u.why = try std.fmt.allocPrint(arena, "{s}: layer {d} ({s}): {s}{s}", .{
-                    u.image, n, l.digest, @errorName(e),
+                    u.image, n, l.digest, layer.describe(e),
                     if (e == error.FsFailed) try std.fmt.allocPrint(arena, " ({s}: {s})", .{
                         layer.last_fs_error.op, @tagName(layer.last_fs_error.errno),
                     }) else "",
