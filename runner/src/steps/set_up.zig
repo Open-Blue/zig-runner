@@ -287,8 +287,11 @@ pub const Tools = struct {
 };
 
 /// The release's packages and tools installed, on its image: the root variant's whole script.
+/// The image's own packages are upgraded first: Ubuntu publishes fixes sooner than images with them.
 fn installScript(comptime r: ubuntu.Release) []const u8 {
     return "apt-get update -qq && DEBIAN_FRONTEND=noninteractive " ++
+        "apt-get upgrade -y -qq --with-new-pkgs --no-install-recommends >/dev/null && " ++
+        "DEBIAN_FRONTEND=noninteractive " ++
         "apt-get install -y -qq --no-install-recommends " ++ packageList(r) ++
         " >/dev/null && rm -rf /var/lib/apt/lists/* && " ++ Tools.of(r).script();
 }
@@ -1105,6 +1108,15 @@ pub fn usesZig(job: job_mod.Job) bool {
         else => {},
     };
     return false;
+}
+
+test "an image's own packages are upgraded before the runner's are installed" {
+    for (std.enums.values(ubuntu.Release)) |r| for ([_]bool{ false, true }) |as_runner| {
+        const script = provisionScript(r, as_runner);
+        const upgrade = std.mem.indexOf(u8, script, "apt-get upgrade -y").?;
+        try std.testing.expect(upgrade > std.mem.indexOf(u8, script, "apt-get update").?);
+        try std.testing.expect(upgrade < std.mem.indexOf(u8, script, "apt-get install").?);
+    };
 }
 
 test "every tool the provision script downloads is checked against a pinned digest, on amd64 and arm64" {
