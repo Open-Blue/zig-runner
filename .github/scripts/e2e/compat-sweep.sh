@@ -98,6 +98,7 @@ apt-get update -q >/tmp/apt.log 2>&1 && apt-get install -y -q nftables iproute2 
 	tail -n 40 /tmp/apt.log
 	exit 1
 }
+touch /out/apt-done
 mkdir -p /sys/fs/cgroup/init
 for p in $(</sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs || true; done
 echo "+cpu +memory +pids +io" >/sys/fs/cgroup/cgroup.subtree_control
@@ -128,10 +129,15 @@ IN
 		"$base" bash -c '/live/inner.sh >>/out/runner.log 2>&1' >/dev/null
 	for _ in $(seq 360); do
 		grep -aq "registered runner\|registered earlier" "$out/runner.log" 2>/dev/null && break
+		[[ $(docker inspect -f '{{.State.Running}}' "$runner") == true ]] || break
 		sleep 1
 	done
 	grep -aq "registered runner\|registered earlier" "$out/runner.log" || {
-		echo "compat-sweep: the runner did not register; its log:" >&2
+		if [[ -e $out/apt-done ]]; then
+			echo "compat-sweep: the runner did not register; its log:" >&2
+		else
+			echo "compat-sweep: apt did not install the container's packages, so no runner started; its log:" >&2
+		fi
 		tail -n 30 "$out/runner.log" >&2
 		exit 1
 	}
