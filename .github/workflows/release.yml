@@ -217,11 +217,11 @@ jobs:
           path: dist/
           retention-days: 1
 
-  binaries-zig-build:
-    name: Binaries (same as zig build)
-    needs: binaries-check
+  zig-build:
+    name: zig build
+    needs: changes
     if: >-
-      ${{ !cancelled() && needs.binaries-check.result == 'success'
+      ${{ !cancelled() && needs.changes.outputs.code != 'false'
       && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
     runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
     timeout-minutes: 30
@@ -232,22 +232,45 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Zig
+        run: .github/scripts/setup/install-zig.sh
+
+      - name: Build with zig build
+        run: |
+          (cd runner && zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl \
+            -Dversion="$TAG" --prefix "$RUNNER_TEMP/zig-build")
+          mkdir "$RUNNER_TEMP/split"
+          .github/scripts/build/split-debug.sh "$RUNNER_TEMP/zig-build/bin/runner" \
+            "$RUNNER_TEMP/split/zig-runner-linux-x86_64" "$RUNNER_TEMP/zig-runner-linux-x86_64.debug"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zig-build
+          path: ${{ runner.temp }}/split/
+          retention-days: 1
+
+  binaries-zig-build:
+    name: Binaries (same as zig build)
+    needs: [binaries-check, zig-build]
+    if: >-
+      ${{ !cancelled() && needs.binaries-check.result == 'success'
+      && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
+    timeout-minutes: 10
+    permissions: {}
+    steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: binaries
           path: ${{ runner.temp }}/dist
 
-      - name: Install Zig
-        run: .github/scripts/setup/install-zig.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zig-build
+          path: ${{ runner.temp }}/zig-build
 
       - name: The same as zig build
-        run: |
-          (cd runner && zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl \
-            -Dversion="$TAG" --prefix "$RUNNER_TEMP/zig-build")
-          mkdir "$RUNNER_TEMP/split"
-          .github/scripts/build/split-debug.sh "$RUNNER_TEMP/zig-build/bin/runner" "$RUNNER_TEMP/split/zig-runner-linux-x86_64" \
-            "$RUNNER_TEMP/split/zig-runner-linux-x86_64.debug"
-          cmp "$RUNNER_TEMP/split/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
+        run: cmp "$RUNNER_TEMP/zig-build/zig-runner-linux-x86_64" "$RUNNER_TEMP/dist/zig-runner-linux-x86_64"
 
   release-builds:
     name: Release builds
