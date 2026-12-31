@@ -31,7 +31,7 @@ scratch=$(mktemp -d "$cache/../.fuzz-group.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
 echo "::group::The build"
-"$here/zig-fuzz.sh" "${targets[0]}" 1 30 "$scratch/build" || [[ -e $cache/f/crash ]] || exit 1
+ZIG_LOCAL_CACHE_DIR=$cache "$here/zig-fuzz.sh" "${targets[0]}" 1 30 "$scratch/build" || [[ -e $cache/f/crash ]] || exit 1
 echo "::endgroup::"
 for ((slot = 0; slot < jobs; slot++)); do
 	mkdir -p "$scratch/$slot/tmp"
