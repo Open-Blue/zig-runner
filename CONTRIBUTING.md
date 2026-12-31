@@ -245,9 +245,13 @@ For the maintainer. Look first for what can go: experiments that are over, scrip
 
 1. On a `release/vX.Y.Z` branch, run `changie batch auto`. Edit `.changes/vX.Y.Z.md` into notes a
    reader can use, with a "Before you upgrade" part if anything needs doing. Run `changie merge`,
-   which also sets the version in `runner/build.zig.zon`. Merge it as any pull request.
-2. Try `main` on a pool of your own: `.github/scripts/e2e/e2e.sh check LABEL`.
-3. Check that `main`'s own CI is green, then tag the merged commit:
+   which also sets the version in `runner/build.zig.zon`.
+2. On the same branch, give jobs an image with today's security updates:
+   `.github/scripts/release/provisioned-pin.sh refresh`, commit and push, then
+   `gh workflow run provisioned-image.yml --ref release/vX.Y.Z`. When that run is done, run
+   `.github/scripts/release/provisioned-pin.sh update` and commit. Merge it as any pull request.
+3. Try `main` on a pool of your own: `.github/scripts/e2e/e2e.sh check LABEL`.
+4. Check that `main`'s own CI is green, then tag the merged commit:
    `git tag -a vX.Y.Z -m vX.Y.Z COMMIT && git push origin vX.Y.Z`. `release.yml` does the rest.
-4. When the release is out, run `.github/scripts/release/compose-pin.sh --update` and merge the result:
+5. When the release is out, run `.github/scripts/release/compose-pin.sh --update` and merge the result:
    it puts the new image in `deploy/compose.yaml`. The nightly run fails until then.

@@ -2,8 +2,8 @@
 # The default job image with the runner's packages installed: what the runner provisions every
 # new machine with (set_up.zig, `provisionScript`), built once here
 # and pulled instead (runner/src/steps/provisioned.zig). It holds no copy of that script: the
-# "provisioned image" workflow gets the base image, the script and the fingerprint from the runner
-# binary itself (`--provisioned-image=VARIANT`, `--provision-script=VARIANT`) and passes them in.
+# "provisioned image" workflow gets the base image, the script and the fingerprint from the runner's
+# code (`provisioned-pin.sh fingerprints`) and passes them in. By hand, the runner prints them:
 #
 #   docker build -f runner/provisioned.Dockerfile \
 #     --build-arg BASE="$(runner --provisioned-image=26.04-root | cut -d' ' -f1)" \
