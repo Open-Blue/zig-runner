@@ -173,6 +173,9 @@ pub const Resolved = union(enum) {
         /// One of the operator's job hooks (`steps/hooks.zig`): always run, its script bound
         /// read-only, and with the runner's environment, none of the job's.
         hook: bool = false,
+        /// One of a JavaScript action's scripts (`scriptRun`): it always runs, and what it left may
+        /// key the steps after it (`Backend.leftByAction`).
+        js_action: bool = false,
         /// The working directory holds a secret, so it is a secret variable under this alias
         /// (`secretAlias`) and `working_directory` is null: in the command, its `cd` would be in
         /// the step's key (#102).
@@ -1649,7 +1652,7 @@ fn runResolvedStep(
 /// `s` with its expressions evaluated, itself when there is none or they fail, null for null.
 /// A JavaScript action's script as a `run:` step: no shell, no working directory.
 pub fn scriptRun(script: []const u8, env: []const job_mod.EnvVar) Resolved {
-    return .{ .run = .{ .script = script, .shell = null, .working_directory = null, .env = env } };
+    return .{ .run = .{ .script = script, .shell = null, .working_directory = null, .env = env, .js_action = true } };
 }
 
 /// The `steps` context entry of a step that did not run, so later conditions see it as skipped.

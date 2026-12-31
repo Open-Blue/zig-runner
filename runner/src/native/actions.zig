@@ -1445,6 +1445,86 @@ test "JavaScript actions natively: pre, main and post with their inputs, state, 
     }
 }
 
+test "native step cache: a step after a JavaScript action replays only when the action left the same and could change nothing else" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testActions(arena, &tmp);
+    const shared = try Backend.testShare(arena, &tmp, &cfg);
+    const rt = js.runtimes.get(.bun);
+    cfg.images = try docker_action.testImage(arena, &tmp, rt.image, "{}");
+    const bin = try std.fmt.allocPrint(arena, "images/{s}/rootfs{s}", .{ try images.key(arena, rt.image), rt.binary });
+    try tmp.dir.createDirPath(io, std.fs.path.dirnamePosix(bin).?);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = bin,
+        .data = "#!/bin/sh\nexec /bin/sh \"$@\"\n",
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    const reads = "{\"Contents\":\"read\",\"Packages\":\"none\"}";
+    const user_secret = [_]job_mod.Input{.{ .name = "key", .value = .{ .lit = "s3cr3t-of-user" } }};
+    const own_token = [_]job_mod.Input{.{ .name = "token", .value = .{ .lit = "tok-of-job" } }};
+    const Case = struct {
+        name: []const u8,
+        main: []const u8 = "echo x >> /shared/actions; echo same > /left; m=$(cat /proc/sys/kernel/random/uuid); " ++
+            "printf 'FROM<<%s\\naction\\n%s\\n' \"$m\" \"$m\" >> \"$GITHUB_ENV\"\n",
+        with: []const job_mod.Input = &own_token,
+        permissions: []const u8 = reads,
+        secrets: []const []const u8 = &.{ "tok-of-job", "s3cr3t-of-user" },
+        /// How often the step after the action runs in two jobs.
+        runs: usize = 2,
+    };
+    for ([_]Case{
+        .{ .name = "same", .runs = 1 },
+        .{ .name = "bare", .with = &.{}, .secrets = &.{}, .runs = 1 },
+        .{ .name = "differs", .main = "echo x >> /shared/n; wc -l < /shared/n > /left\n" },
+        .{ .name = "env", .main = "echo x >> /shared/e; echo \"FROM=$(wc -l < /shared/e)\" >> \"$GITHUB_ENV\"\n" },
+        .{ .name = "writes", .permissions = "{\"Contents\":\"read\",\"Packages\":\"write\"}" },
+        .{ .name = "untold", .permissions = "" },
+        .{ .name = "secret", .with = &user_secret },
+        .{ .name = "token", .main = "echo \"$INPUT_TOKEN\" > /left\n" },
+        .{ .name = "base64", .main = "printf 'x:%s' \"$INPUT_TOKEN\" | base64 > /left\n" },
+        // Only a root runner keeps the process: rootless, it ended with its step.
+        .{ .name = "process", .main = Backend.leaves, .runs = if (std.os.linux.geteuid() == 0) 2 else 1 },
+        .{ .name = "tool", .main = "mkdir -p \"$RUNNER_TOOL_CACHE/made-$$-$(date +%N)\"\n" },
+    }) |c| {
+        try testRepo(arena, &tmp, c.name, &.{
+            .{ "action.yml", "inputs:\n  token: {}\n  key: {}\nruns:\n  using: node24\n  main: main.js\n" },
+            .{ "main.js", c.main },
+        });
+        const after = try std.fmt.allocPrint(arena, "echo x >> /shared/{s}; echo \"after FROM=$FROM\"", .{c.name});
+        var job = testJob(&.{ usesStep("js", "o", c.name, "v1", c.with), usesStep("again", "o", c.name, "v1", c.with), testStep(after) });
+        job.github.server_url = "file:///srv/git";
+        job.job_token = "tok-of-job";
+        job.secrets = c.secrets;
+        job.token_permissions = c.permissions;
+        for ([_][]const u8{ "1", "2" }) |n| {
+            var w: std.Io.Writer.Allocating = .init(arena);
+            var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+            log.setSecrets(try @import("../redact.zig").expand(arena, job.secrets));
+            const res = try job_steps.run(arena, io, .{
+                .native = cfg,
+                .step_user = .root,
+                .step_cache = true,
+                .test_ran_marker = try std.mem.concat(arena, u8, &.{ c.name, n }),
+                .gpa = std.testing.allocator,
+                .package_caches = true,
+                .trusted = true,
+                .tool_trees = true,
+            }, job, &log);
+            errdefer std.debug.print("{s}, job {s}:\n{s}\n", .{ c.name, n, w.written() });
+            try std.testing.expect(res.succeeded);
+            if (std.mem.eql(u8, c.name, "same")) try Backend.expectLines(w.written(), &.{"after FROM=action"});
+        }
+        errdefer std.debug.print("case {s}\n", .{c.name});
+        try std.testing.expectEqual(c.runs, Backend.runs(arena, shared, c.name));
+        // The action itself runs each time: two uses in two jobs, of the two cases so far.
+        if (std.mem.eql(u8, c.name, "bare")) try std.testing.expectEqual(8, Backend.runs(arena, shared, "actions"));
+    }
+}
+
 test "a JavaScript action Bun refuses runs again with Node natively, and the steps after it run" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

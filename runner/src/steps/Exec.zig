@@ -358,6 +358,8 @@ pub fn resolveRunStep(
     if (x.step_cache) {
         const reason: ?[]const u8 = if (resolved.run.hook)
             "it is the runner's job hook"
+        else if (resolved.run.js_action)
+            "it is a JavaScript action"
         else if (uses_secrets)
             "it uses secrets"
         else if (oidc != null)
