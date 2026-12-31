@@ -22,6 +22,10 @@ status=0
 while IFS= read -r file; do
 	want=$(grep -c -E '^[[:space:]]*test\b' "$file" || true)
 	((want > 0)) || continue
+	if [[ $file != src/main.zig ]] && ! grep -qF "    _ = @import(\"${file#src/}\");" src/main.zig; then
+		echo "::error file=runner/$file::a run with a filter misses its tests: import it in the comptime block of runner/src/main.zig"
+		status=1
+	fi
 	module=${file#src/}
 	module=${module%.zig}
 	module=${module//\//.}
