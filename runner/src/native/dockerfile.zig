@@ -33,7 +33,9 @@
 //! `ADD` of an xz or bzip2 archive or of a git repository, `ONBUILD`, `FROM` for another
 //! platform, `RUN` with a `--mount` other than a cache or a secret, `--network` or `--security`,
 //! `COPY` with `--parents` or
-//! `--exclude`, a heredoc script with a `#!` line, and an escape directive other than `\`.
+//! `--exclude`, a heredoc script with a `#!` line, an escape directive other than `\`, a form of
+//! `${...}` Docker does not have, a variable in `COPY --from`, and a flag on an instruction that
+//! has none here.
 //! Metadata Docker records but a Docker action never uses (`EXPOSE`, `VOLUME`, `STOPSIGNAL`, `MAINTAINER`) is accepted and ignored.
 
 const std = @import("std");
@@ -47,10 +49,13 @@ const layer_view = @import("layer_view.zig");
 const oci_layer = @import("oci/layer.zig");
 const gzip = @import("oci/zlibng.zig");
 const zstd = @import("oci/libzstd.zig");
+const words = @import("dockerfile_words.zig");
 const KeyHasher = @import("Store.zig").KeyHasher;
 
 const Allocator = std.mem.Allocator;
 const View = layer_view.View;
+const lookup = words.lookup;
+pub const Var = words.Var;
 
 pub const Kind = enum { from, run, copy, add, env, workdir, entrypoint, cmd, arg, user, label, shell, healthcheck, ignored };
 
@@ -85,13 +90,14 @@ const max_heredocs = 64;
 
 pub fn parse(arena: Allocator, text: []const u8) !Parsed {
     var out: std.ArrayList(Instruction) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
+    const bom = "\xef\xbb\xbf";
+    var lines = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, text, bom)) text[bom.len..] else text, '\n');
     var n: u32 = 0;
     var directives = true;
     while (lines.next()) |raw| {
         n += 1;
         const first_line = n;
-        var line = std.mem.trim(u8, raw, " \t\r");
+        var line = std.mem.trim(u8, raw, words.blank);
         if (line.len == 0) continue;
         if (line[0] == '#') {
             // `# syntax=...` and `# escape=...` only before the first instruction.
@@ -103,21 +109,22 @@ pub fn parse(arena: Allocator, text: []const u8) !Parsed {
         }
         directives = false;
         var joined: std.ArrayList(u8) = .empty;
-        while (std.mem.endsWith(u8, line, "\\")) {
-            try joined.appendSlice(arena, line[0 .. line.len - 1]);
-            // A continuation's comment lines and empty lines are dropped, as Docker drops them.
+        while (continued(line)) |part| {
+            try joined.appendSlice(arena, part);
+            // A continuation's comment lines and empty lines are dropped, as Docker drops them; the
+            // spaces a line starts with are the instruction's.
             line = while (lines.next()) |more| {
                 n += 1;
-                const t = std.mem.trim(u8, more, " \t\r");
+                const t = std.mem.trimStart(u8, more, words.blank);
                 if (t.len == 0 or t[0] == '#') continue;
-                break t;
+                break std.mem.trimEnd(u8, more, "\r");
             } else "";
         }
         try joined.appendSlice(arena, line);
-        const full = std.mem.trim(u8, joined.items, " \t");
-        const end = std.mem.indexOfAny(u8, full, " \t") orelse full.len;
+        const full = std.mem.trim(u8, joined.items, words.blank);
+        const end = std.mem.indexOfAny(u8, full, words.blank) orelse full.len;
         const word = full[0..end];
-        const rest = std.mem.trim(u8, full[end..], " \t");
+        const rest = std.mem.trim(u8, full[end..], words.blank);
         const kind = kindOf(word) orelse return .{ .refused = .{
             .line = first_line,
             .why = try std.fmt.allocPrint(arena, "`{s}` is not native yet", .{word}),
@@ -135,9 +142,9 @@ pub fn parse(arena: Allocator, text: []const u8) !Parsed {
                 const closed = while (lines.next()) |l| {
                     n += 1;
                     const trimmed = std.mem.trimEnd(u8, l, "\r");
-                    const content = if (m.strip_tabs) std.mem.trimStart(u8, trimmed, "\t") else trimmed;
-                    if (std.mem.eql(u8, content, m.name)) break true;
-                    try body.appendSlice(arena, content);
+                    const tabs = if (m.strip_tabs) std.mem.findNone(u8, trimmed, "\t") orelse trimmed.len else 0;
+                    if (std.mem.eql(u8, trimmed[tabs..], m.name)) break true;
+                    try body.appendSlice(arena, l[tabs..]);
                     try body.append(arena, '\n');
                 } else false;
                 if (!closed) return .{ .refused = .{
@@ -151,7 +158,16 @@ pub fn parse(arena: Allocator, text: []const u8) !Parsed {
         try out.append(arena, .{
             .kind = kind,
             .text = rest,
-            .json = try jsonForm(arena, rest),
+            .json = jsonForm(arena, rest) catch |e| switch (e) {
+                error.NotStrings => switch (kind) {
+                    .run, .copy, .add, .cmd, .entrypoint, .shell => return .{ .refused = .{
+                        .line = first_line,
+                        .why = not_strings,
+                    } },
+                    else => null,
+                },
+                else => return e,
+            },
             .heredocs = heredocs,
             .line = first_line,
         });
@@ -159,6 +175,14 @@ pub fn parse(arena: Allocator, text: []const u8) !Parsed {
     if (out.items.len == 0 or out.items[0].kind != .from and out.items[0].kind != .arg)
         return .{ .refused = .{ .line = 1, .why = "a Dockerfile starts with FROM (after ARG)" } };
     return .{ .ok = out.items };
+}
+
+/// What a line holds before the `\` that continues it on the next, blanks after it allowed; null
+/// when it ends there, as it does after `\\`.
+fn continued(line: []const u8) ?[]const u8 {
+    const t = std.mem.trimEnd(u8, line, " \t");
+    if (!std.mem.endsWith(u8, t, "\\") or std.mem.endsWith(u8, t, "\\\\")) return null;
+    return t[0 .. t.len - 1];
 }
 
 fn directive(line: []const u8) ?struct { name: []const u8, value: []const u8 } {
@@ -349,13 +373,20 @@ fn cacheMount(arena: Allocator, value: []const u8, workdir: []const u8) Allocato
     return .{ .ok = m };
 }
 
-fn jsonForm(arena: Allocator, text: []const u8) Allocator.Error!?[]const []const u8 {
+fn jsonForm(arena: Allocator, text: []const u8) error{ OutOfMemory, NotStrings }!?[]const []const u8 {
     if (!std.mem.startsWith(u8, text, "[")) return null;
-    return std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |e| switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => null,
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
     };
+    const out = try arena.alloc([]const u8, v.array.items.len);
+    for (v.array.items, out) |item, *o| o.* = if (item == .string) item.string else return error.NotStrings;
+    return out;
 }
+
+const not_strings = "a JSON array of something other than strings";
 
 const Marker = struct { name: []const u8, expand: bool, strip_tabs: bool };
 
@@ -400,119 +431,12 @@ fn scanHeredocs(arena: Allocator, text: []const u8) !struct { found: []const Mar
     return .{ .found = found.items, .others = others };
 }
 
-/// Docker's substitution in `text` from `vars` (later entries win): `$NAME`, `${NAME}`,
-/// `${NAME:-word}` and `${NAME:+word}`, and `\$` for a literal dollar. An unset name is empty.
-fn substitute(arena: Allocator, text: []const u8, vars: []const Var) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        if (c == '\\' and i + 1 < text.len and text[i + 1] == '$') {
-            try out.append(arena, '$');
-            i += 2;
-            continue;
-        }
-        if (c != '$' or i + 1 >= text.len) {
-            try out.append(arena, c);
-            i += 1;
-            continue;
-        }
-        if (text[i + 1] == '{') {
-            const close = std.mem.indexOfScalarPos(u8, text, i + 2, '}') orelse {
-                try out.appendSlice(arena, text[i..]);
-                break;
-            };
-            const inner = text[i + 2 .. close];
-            i = close + 1;
-            if (std.mem.indexOf(u8, inner, ":-")) |op| {
-                const v = lookup(vars, inner[0..op]);
-                try out.appendSlice(arena, if (v != null and v.?.len > 0) v.? else inner[op + 2 ..]);
-            } else if (std.mem.indexOf(u8, inner, ":+")) |op| {
-                const v = lookup(vars, inner[0..op]);
-                if (v != null and v.?.len > 0) try out.appendSlice(arena, inner[op + 2 ..]);
-            } else try out.appendSlice(arena, lookup(vars, inner) orelse "");
-            continue;
-        }
-        var end = i + 1;
-        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) end += 1;
-        if (end == i + 1) {
-            try out.append(arena, c);
-            i += 1;
-            continue;
-        }
-        try out.appendSlice(arena, lookup(vars, text[i + 1 .. end]) orelse "");
-        i = end;
-    }
-    return out.items;
-}
-
-pub const Var = struct { name: []const u8, value: []const u8 };
-
-fn lookup(vars: []const Var, name: []const u8) ?[]const u8 {
-    var i = vars.len;
-    while (i > 0) {
-        i -= 1;
-        if (std.mem.eql(u8, vars[i].name, name)) return vars[i].value;
-    }
-    return null;
-}
-
 fn put(arena: Allocator, list: *std.ArrayList(Var), name: []const u8, value: []const u8) !void {
     for (list.items) |*v| if (std.mem.eql(u8, v.name, name)) {
         v.value = value;
         return;
     };
     try list.append(arena, .{ .name = name, .value = value });
-}
-
-/// `NAME=value ...` pairs (values may be quoted), or the legacy `NAME value` form of ENV and
-/// LABEL.
-fn pairs(arena: Allocator, text: []const u8) ![]const Var {
-    var out: std.ArrayList(Var) = .empty;
-    const first_space = std.mem.indexOfAny(u8, text, " \t") orelse text.len;
-    if (std.mem.indexOfScalar(u8, text[0..first_space], '=') == null) {
-        try out.append(arena, .{
-            .name = text[0..first_space],
-            .value = std.mem.trim(u8, text[first_space..], " \t"),
-        });
-        return out.items;
-    }
-    for (try words(arena, text)) |w| {
-        const eq = std.mem.indexOfScalar(u8, w, '=') orelse continue;
-        try out.append(arena, .{ .name = w[0..eq], .value = w[eq + 1 ..] });
-    }
-    return out.items;
-}
-
-/// Splits at unquoted whitespace, with double and single quotes grouping (and removed) and `\`
-/// escaping the next byte, as Docker reads ENV, LABEL, ARG and COPY's arguments.
-fn words(arena: Allocator, text: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var cur: std.ArrayList(u8) = .empty;
-    var quote: u8 = 0;
-    var in_word = false;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (c == '\\' and i + 1 < text.len and quote != '\'') {
-            i += 1;
-            try cur.append(arena, text[i]);
-            in_word = true;
-        } else if (quote != 0) {
-            if (c == quote) quote = 0 else try cur.append(arena, c);
-        } else if (c == '"' or c == '\'') {
-            quote = c;
-            in_word = true;
-        } else if (c == ' ' or c == '\t') {
-            if (in_word) try out.append(arena, try cur.toOwnedSlice(arena));
-            in_word = false;
-        } else {
-            try cur.append(arena, c);
-            in_word = true;
-        }
-    }
-    if (in_word) try out.append(arena, try cur.toOwnedSlice(arena));
-    return out.items;
 }
 
 /// One step of a build: its key, and the layer it makes, if any.
@@ -671,6 +595,8 @@ pub const Stage = struct {
     key: [64]u8,
     /// `SHELL`, for the stages that continue this one.
     shell: []const []const u8,
+    /// Its build arguments and env, which those stages have too.
+    vars: []const Var = &.{},
     /// Whether the last stage needs it. A stage nothing needs is not planned or built.
     needed: bool,
 };
@@ -790,23 +716,84 @@ const Planner = struct {
         return p.refuse(line, try std.fmt.allocPrint(p.arena, fmt, args));
     }
 
+    fn json(p: *Planner, line: u32, text: []const u8) error{ Refused, OutOfMemory }!?[]const []const u8 {
+        return jsonForm(p.arena, text) catch |e| switch (e) {
+            error.NotStrings => p.refuse(line, not_strings),
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    /// One word of an instruction, as Docker's shell reads it.
+    fn expand(p: *Planner, line: u32, word: []const u8, vars: []const Var) error{ Refused, OutOfMemory }![]const u8 {
+        var why: []const u8 = "";
+        return words.expand(p.arena, word, vars, .removed, &why) catch |e| switch (e) {
+            error.BadWord => p.refuseFmt(line, "failed to process `{s}`: {s}", .{ word, why }),
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    /// ENV's and LABEL's `NAME=value ...`, or the legacy `NAME value`. Every value is expanded with
+    /// what was set before the instruction.
+    fn pairs(p: *Planner, ins: Instruction, vars: []const Var) ![]const Var {
+        const what = if (ins.kind == .env) "ENV" else "LABEL";
+        const ws = try words.split(p.arena, ins.text);
+        if (ws.len == 0) return p.refuseFmt(ins.line, "`{s}` needs a name and a value", .{what});
+        var out: std.ArrayList(Var) = .empty;
+        if (std.mem.indexOfScalar(u8, ws[0], '=') == null) {
+            const end = std.mem.indexOfAny(u8, ins.text, words.blank) orelse
+                return p.refuseFmt(ins.line, "`{s} {s}` has no value", .{ what, ins.text });
+            try out.append(p.arena, .{
+                .name = try p.expand(ins.line, ins.text[0..end], vars),
+                .value = try p.expand(ins.line, std.mem.trimStart(u8, ins.text[end..], words.blank), vars),
+            });
+            return out.items;
+        }
+        for (ws) |w| {
+            const eq = std.mem.indexOfScalar(u8, w, '=') orelse
+                return p.refuseFmt(ins.line, "can't find = in `{s}`: `{s}` takes name=value", .{ w, what });
+            if (eq == 0) return p.refuseFmt(ins.line, "`{s} {s}` has no name", .{ what, w });
+            try out.append(p.arena, .{
+                .name = try p.expand(ins.line, w[0..eq], vars),
+                .value = try p.expand(ins.line, w[eq + 1 ..], vars),
+            });
+        }
+        return out.items;
+    }
+
+    /// ARG's declarations into `vars`, each seeing the ones before it: the build's value as it is,
+    /// else the default, else the one before the first FROM (`global`), else nothing is set.
+    fn declare(p: *Planner, ins: Instruction, vars: *std.ArrayList(Var), global: []const Var) !void {
+        const ws = try words.split(p.arena, ins.text);
+        if (ws.len == 0) return p.refuse(ins.line, "`ARG` needs a name");
+        for (ws) |w| {
+            const eq = std.mem.indexOfScalar(u8, w, '=');
+            const name = w[0 .. eq orelse w.len];
+            if (name.len == 0) return p.refuseFmt(ins.line, "`ARG {s}` has no name", .{w});
+            const value = lookup(p.build_args, name) orelse
+                if (eq) |e| try p.expand(ins.line, w[e + 1 ..], vars.items) else lookup(global, name) orelse continue;
+            try put(p.arena, vars, name, value);
+        }
+    }
+
     /// A `FROM`'s parts, with the global ARGs substituted.
     const FromParts = struct { image: []const u8, name: []const u8, platform: []const u8 };
 
     fn parseFrom(p: *Planner, ins: Instruction) !FromParts {
-        const ws = try words(p.arena, try substitute(p.arena, ins.text, p.global.items));
-        var i: usize = 0;
+        var text = ins.text;
         var platform: []const u8 = "";
-        while (i < ws.len and std.mem.startsWith(u8, ws[i], "--")) : (i += 1) {
-            if (!std.mem.startsWith(u8, ws[i], "--platform="))
-                return p.refuseFmt(ins.line, "`FROM {s}` is not native yet", .{ws[i]});
-            platform = ws[i]["--platform=".len..];
+        while (try words.takeFlag(p.arena, &text)) |flag| {
+            if (!std.mem.startsWith(u8, flag, "--platform="))
+                return p.refuseFmt(ins.line, "`FROM {s}` is not native yet", .{flag});
+            platform = try p.expand(ins.line, flag["--platform=".len..], p.global.items);
+            if (platform.len == 0) return p.refuseFmt(ins.line, "`FROM {s}` is an empty platform", .{flag});
         }
-        const rest = ws[i..];
+        const rest = try words.fields(p.arena, text);
         const named = rest.len == 3 and std.ascii.eqlIgnoreCase(rest[1], "as");
         if (rest.len != 1 and !named) return p.refuse(ins.line, "`FROM` takes an image, and `AS` a name");
+        const image = try p.expand(ins.line, rest[0], p.global.items);
+        if (image.len == 0) return p.refuseFmt(ins.line, "`FROM {s}` is an empty name", .{rest[0]});
         return .{
-            .image = rest[0],
+            .image = image,
             .name = if (named) try std.ascii.allocLowerString(p.arena, rest[2]) else "",
             .platform = platform,
         };
@@ -818,7 +805,7 @@ const Planner = struct {
         var i: usize = 0;
         // ARGs before the first FROM are in scope for the FROMs only.
         while (i < ins.len and ins[i].kind == .arg) : (i += 1) {
-            for (try argDecls(arena, ins[i].text, p.build_args, &.{})) |v| try put(arena, &p.global, v.name, v.value);
+            try p.declare(ins[i], &p.global, &.{});
         }
         if (i == ins.len or ins[i].kind != .from)
             return p.refuse(if (i < ins.len) ins[i].line else 1, "a Dockerfile starts with FROM (after ARG)");
@@ -876,15 +863,16 @@ const Planner = struct {
         return .{ .stages = p.stages.items, .final = @intCast(final) };
     }
 
-    /// The `--from=` value of a COPY, with the global ARGs substituted; null when it has none.
+    /// The `--from=` value of a COPY; null when it has none. A variable in it is refused, as Docker
+    /// refuses it.
     fn fromFlag(p: *Planner, ins: Instruction) !?[]const u8 {
         var text = ins.text;
-        while (std.mem.startsWith(u8, text, "--")) {
-            const end = std.mem.indexOfAny(u8, text, " \t") orelse text.len;
-            const flag = text[0..end];
-            text = std.mem.trimStart(u8, text[end..], " \t");
-            if (std.mem.startsWith(u8, flag, "--from="))
-                return try substitute(p.arena, flag["--from=".len..], p.global.items);
+        while (try words.takeFlag(p.arena, &text)) |flag| {
+            if (!std.mem.startsWith(u8, flag, "--from=")) continue;
+            const from = flag["--from=".len..];
+            if (!std.mem.eql(u8, from, try p.expand(ins.line, from, &.{})))
+                return p.refuse(ins.line, "a variable in `COPY --from`: name a stage `FROM` it, and copy from that");
+            return from;
         }
         return null;
     }
@@ -904,7 +892,8 @@ const Planner = struct {
         env: std.ArrayList(Var) = .empty,
         /// The image's labels: the base's, then each `LABEL`'s, a later one over an earlier name.
         labels: std.ArrayList(Var) = .empty,
-        args: std.ArrayList(Var) = .empty,
+        /// The build arguments and the env, the later of two of one name: what an instruction sees.
+        vars: std.ArrayList(Var) = .empty,
         workdir: []const u8 = "/",
         shell: []const []const u8 = default_shell,
         key: [64]u8,
@@ -927,6 +916,7 @@ const Planner = struct {
             // The chain goes on from where the parent stage ended: a stage that starts from another is
             // the same state, so its layers are the ones a Dockerfile of the same steps in one stage has.
             st = .{ .cfg = parent.config, .shell = parent.shell, .key = parent.key };
+            try st.vars.appendSlice(arena, parent.vars);
         } else if (std.mem.eql(u8, from.image, "scratch")) {
             base = .scratch;
             // An image of nothing has the PATH Docker gives every container that has none.
@@ -947,39 +937,54 @@ const Planner = struct {
         for (st.cfg.env) |kv| {
             const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
             try put(arena, &st.env, kv[0..eq], kv[eq + 1 ..]);
+            try put(arena, &st.vars, kv[0..eq], kv[eq + 1 ..]);
         }
         for (st.cfg.labels) |l| try put(arena, &st.labels, l.name, l.value);
         if (st.cfg.workdir.len > 0) st.workdir = st.cfg.workdir;
 
         var steps: std.ArrayList(Step) = .empty;
         for (ins[1..]) |x| {
-            // What substitution sees: the build arguments, then the env, which wins.
-            const scope = try std.mem.concat(arena, Var, &.{ st.args.items, st.env.items });
+            const scope = st.vars.items;
             var op: Step.Op = .none;
             var evaluated: []const u8 = x.text;
             var reads: []const u8 = "";
             switch (x.kind) {
                 .from => unreachable,
-                .ignored => continue,
-                .arg => for (try argDecls(arena, try substitute(arena, x.text, scope), p.build_args, p.global.items)) |v|
-                    try put(arena, &st.args, v.name, v.value),
-                .env => {
-                    evaluated = try substitute(arena, x.text, scope);
-                    for (try pairs(arena, evaluated)) |v| try put(arena, &st.env, v.name, v.value);
+                .run, .copy, .add, .healthcheck => {},
+                else => {
+                    var text = x.text;
+                    if (try words.takeFlag(arena, &text)) |flag|
+                        return p.refuseFmt(x.line, "the flag `{s}` is not native here", .{flag});
                 },
-                .label => {
-                    evaluated = try substitute(arena, x.text, scope);
-                    for (try pairs(arena, evaluated)) |v| try put(arena, &st.labels, v.name, v.value);
+            }
+            switch (x.kind) {
+                .from => unreachable,
+                .ignored => continue,
+                .arg => try p.declare(x, &st.vars, p.global.items),
+                .env, .label => {
+                    var fields: std.ArrayList([]const u8) = .empty;
+                    for (try p.pairs(x, scope)) |v| {
+                        try fields.appendSlice(arena, &.{ v.name, v.value });
+                        if (x.kind == .label) {
+                            try put(arena, &st.labels, v.name, v.value);
+                            continue;
+                        }
+                        try put(arena, &st.env, v.name, v.value);
+                        try put(arena, &st.vars, v.name, v.value);
+                    }
+                    evaluated = try arena.dupe(u8, &listDigest(fields.items));
                 },
                 .workdir => {
-                    const w = try substitute(arena, x.text, scope);
+                    if (x.text.len == 0) return p.refuse(x.line, "`WORKDIR` needs a directory");
+                    const w = try p.expand(x.line, x.text, scope);
                     st.workdir = try std.fs.path.resolvePosix(arena, &.{ st.workdir, w });
                     evaluated = st.workdir;
                     st.cfg.workdir = st.workdir;
                     op = .{ .mkdir = .{ .path = st.workdir, .user = st.cfg.user } };
                 },
                 .user => {
-                    evaluated = try substitute(arena, x.text, scope);
+                    if (x.text.len == 0) return p.refuse(x.line, "`USER` needs a user");
+                    evaluated = try p.expand(x.line, x.text, scope);
                     st.cfg.user = evaluated;
                 },
                 .shell => {
@@ -1041,11 +1046,12 @@ const Planner = struct {
                     var run_ins = x;
                     if (mounts.items.len > 0 or secrets.items.len > 0) {
                         run_ins.text = rest;
-                        run_ins.json = try jsonForm(arena, rest);
+                        run_ins.json = try p.json(x.line, rest);
                     }
                     var run_env: std.ArrayList([]const u8) = .empty;
-                    for (st.env.items) |v| try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
-                    for (st.args.items) |v| if (lookup(st.env.items, v.name) == null)
+                    for (st.env.items) |v|
+                        try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, lookup(scope, v.name).? }));
+                    for (scope) |v| if (lookup(st.env.items, v.name) == null)
                         try run_env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ v.name, v.value }));
                     const argv = try p.command(&st, run_ins);
                     // `RUN []` runs nothing: refused, as it leaves no command (and a heredoc none to be).
@@ -1096,6 +1102,7 @@ const Planner = struct {
             .config = st.cfg,
             .key = st.key,
             .shell = st.shell,
+            .vars = st.vars.items,
             .needed = true,
         };
     }
@@ -1172,8 +1179,8 @@ const Planner = struct {
         }
         if (!std.ascii.eqlIgnoreCase(text[0..end], "CMD") or rest.len == 0)
             return p.refuse(ins.line, "`HEALTHCHECK` takes `CMD` and a command, or `NONE`");
-        check.test_cmd = if (try jsonForm(arena, rest)) |words_|
-            try std.mem.concat(arena, []const u8, &.{ &.{"CMD"}, words_ })
+        check.test_cmd = if (try p.json(ins.line, rest)) |argv|
+            try std.mem.concat(arena, []const u8, &.{ &.{"CMD"}, argv })
         else
             try std.mem.concat(arena, []const u8, &.{ &.{"CMD-SHELL"}, &.{rest} });
         return check;
@@ -1187,16 +1194,13 @@ const Planner = struct {
         var chmod: ?u32 = null;
         var from_name: ?[]const u8 = null;
         var text = ins.text;
-        while (std.mem.startsWith(u8, text, "--")) {
-            const end = std.mem.indexOfAny(u8, text, " \t") orelse text.len;
-            const flag = try substitute(arena, text[0..end], scope);
-            text = std.mem.trimStart(u8, text[end..], " \t");
+        while (try words.takeFlag(arena, &text)) |flag| {
             if (std.mem.startsWith(u8, flag, "--chown=")) {
-                chown = flag["--chown=".len..];
+                chown = try p.expand(ins.line, flag["--chown=".len..], scope);
                 // What BuildKit makes of `:group` is not checked here: the engine decides.
                 if (std.mem.startsWith(u8, chown, ":")) return p.refuse(ins.line, "`--chown` with no user is not native yet");
             } else if (std.mem.startsWith(u8, flag, "--chmod=")) {
-                const mode = flag["--chmod=".len..];
+                const mode = try p.expand(ins.line, flag["--chmod=".len..], scope);
                 // Octal digits only (no sign), within the permission bits and setuid, setgid and sticky.
                 const ok = mode.len > 0 and std.ascii.isDigit(mode[0]);
                 chmod = if (ok) std.fmt.parseInt(u32, mode, 8) catch null else null;
@@ -1204,16 +1208,19 @@ const Planner = struct {
             } //
             else if (std.mem.startsWith(u8, flag, "--from=")) {
                 if (ins.kind == .add) return p.refuse(ins.line, "`ADD --from` is not a Docker instruction");
-                from_name = flag["--from=".len..];
+                from_name = (try p.fromFlag(ins)).?;
             } else if (std.mem.eql(u8, flag, "--link") or std.mem.startsWith(u8, flag, "--link=")) {
                 // A layer made apart from the ones below it: what every layer here is.
             } else return p.refuseFmt(ins.line, "`{s}` is not native yet", .{flag});
         }
-        const ws: []const []const u8 = if (try jsonForm(arena, text)) |j| blk: {
-            const out = try arena.alloc([]const u8, j.len);
-            for (j, out) |w, *o| o.* = try substitute(arena, w, scope);
-            break :blk out;
-        } else try words(arena, try substitute(arena, text, scope));
+        const in_json = try p.json(ins.line, text);
+        const written = in_json orelse try words.fields(arena, text);
+        const ws = try arena.alloc([]const u8, written.len);
+        for (written, ws) |w, *o| {
+            // A heredoc's source is its name, quoted or not.
+            const is_heredoc = in_json == null and std.mem.startsWith(u8, w, "<<");
+            o.* = if (is_heredoc) w else try p.expand(ins.line, w, scope);
+        }
         if (ws.len < 2) return p.refuse(ins.line, "COPY and ADD need a source and a destination");
         const raw_dest = ws[ws.len - 1];
         const given = ws[0 .. ws.len - 1];
@@ -1243,10 +1250,14 @@ const Planner = struct {
         var urls: std.ArrayList([]const u8) = .empty;
         var next_heredoc: usize = 0;
         for (given) |src| {
-            if (ins.json == null and std.mem.startsWith(u8, src, "<<") and next_heredoc < ins.heredocs.len) {
+            if (in_json == null and std.mem.startsWith(u8, src, "<<") and next_heredoc < ins.heredocs.len) {
                 const h = ins.heredocs[next_heredoc];
                 next_heredoc += 1;
-                const content = if (h.expand) try substitute(arena, h.body, scope) else h.body;
+                var why: []const u8 = "";
+                const content = if (h.expand) words.expand(arena, h.body, scope, .kept, &why) catch |e| switch (e) {
+                    error.BadWord => return p.refuseFmt(ins.line, "the heredoc `{s}`: {s}", .{ h.name, why }),
+                    error.OutOfMemory => return error.OutOfMemory,
+                } else h.body;
                 try sources.append(arena, .{ .inline_file = .{ .name = h.name, .content = content } });
                 continue;
             }
@@ -1324,19 +1335,6 @@ fn urlName(url: []const u8) []const u8 {
     const path_start = std.mem.indexOfScalar(u8, after, '/') orelse return "";
     const path = after[path_start..][0 .. std.mem.indexOfAny(u8, after[path_start..], "?#") orelse after.len - path_start];
     return std.fs.path.basenamePosix(path);
-}
-
-/// ARG's declarations, each with the build's value when given, else its default, else the one
-/// before the first FROM (`global`) gave it.
-fn argDecls(arena: Allocator, text: []const u8, build_args: []const Var, global: []const Var) ![]const Var {
-    var out: std.ArrayList(Var) = .empty;
-    for (try words(arena, text)) |w| {
-        const eq = std.mem.indexOfScalar(u8, w, '=');
-        const name = if (eq) |e| w[0..e] else w;
-        const default = if (eq) |e| w[e + 1 ..] else lookup(global, name) orelse "";
-        try out.append(arena, .{ .name = name, .value = lookup(build_args, name) orelse default });
-    }
-    return out.items;
 }
 
 /// Whether an `ADD` source is a git repository, as BuildKit reads it: an scp-style address, the
@@ -2322,7 +2320,7 @@ test "parse: comments, directives, continuations, any case, JSON and shell forms
     const ins = parsed.ok;
     try std.testing.expectEqual(@as(usize, 6), ins.len);
     try std.testing.expectEqual(Kind.run, ins[2].kind);
-    try std.testing.expectEqualStrings("apk add --no-cache curl jq", ins[2].text);
+    try std.testing.expectEqualStrings("apk add --no-cache     curl     jq", ins[2].text);
     try std.testing.expectEqual(@as(u32, 5), ins[2].line);
     try std.testing.expectEqual(Kind.ignored, ins[4].kind);
     try std.testing.expectEqualStrings("/entrypoint.sh", ins[5].json.?[0]);
@@ -2368,17 +2366,6 @@ test "parse: heredocs of RUN, COPY and ADD, with their bodies, and the lines aft
     try std.testing.expectEqualStrings("the heredoc `EOF` is never closed", (try parse(arena, "FROM a\nRUN <<EOF\nx")).refused.why);
     const none = (try parse(arena, "FROM a\nRUN echo $((1<<2)) '<<EOF' \"<<X\"")).ok;
     try std.testing.expectEqual(@as(usize, 0), none[1].heredocs.len);
-}
-
-test "substitute: Docker's forms" {
-    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer a.deinit();
-    const arena = a.allocator();
-    const vars = [_]Var{ .{ .name = "A", .value = "x" }, .{ .name = "E", .value = "" }, .{ .name = "A", .value = "y" } };
-    try std.testing.expectEqualStrings(
-        "y y- z w - $A $",
-        try substitute(arena, "$A ${A}- ${E:-z} ${A:+w} ${E:+no}- \\$A $", &vars),
-    );
 }
 
 test "globMatch: path.Match's pattern, for one path component" {
@@ -2456,6 +2443,180 @@ test "plan: the config the instructions leave, and a key per instruction that ch
     for (st.steps[5..], p3.stages[0].steps[5..]) |x, y| try std.testing.expect(!std.mem.eql(u8, &x.key, &y.key));
 }
 
+test "plan: every form of a variable, a quote and an escape, as BuildKit's shell reads it" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    // What Docker 29.10.2 (BuildKit) made of each word, or a part of why it is refused.
+    const Case = struct { []const u8, union(enum) { is: []const u8, refused: []const u8 } };
+    const cases = [_]Case{
+        .{ "he'll'o", .{ .is = "hello" } },
+        .{ "he\\'llo", .{ .is = "he'llo" } },
+        .{ "he\\\\'llo", .{ .refused = "a single quote is never closed" } },
+        .{ "abc\\tdef", .{ .is = "abctdef" } },
+        .{ "\"abc\\tdef\"", .{ .is = "abc\\tdef" } },
+        .{ "\"abc\\\\tdef\"", .{ .is = "abc\\tdef" } },
+        .{ "'hello\\\\there'", .{ .is = "hello\\\\there" } },
+        .{ "'hello\\'", .{ .is = "hello\\" } },
+        .{ "\"hello\\\"", .{ .refused = "a double quote is never closed" } },
+        .{ "\"''\"", .{ .is = "''" } },
+        .{ "a\\ b", .{ .is = "a b" } },
+        .{ "he$1x $. he$.x", .{ .is = "hex $. he$.x" } },
+        .{ "$001aaa ${999:-b} $@@ $$ ${?}", .{ .is = "aaa b @  " } },
+        .{ "he\\$PWD he\\\\$PWD \"he\\\\$PWD\" '$PWD'", .{ .is = "he$PWD he\\/home he\\/home $PWD" } },
+        .{ "\\${}aaa", .{ .is = "${}aaa" } },
+        .{ "안'녕'$KOREAN", .{ .is = "안녕한국어" } },
+        .{ "$S\"$S\"", .{ .is = "a  ba  b" } },
+        .{ "$QUOTED", .{ .is = "\"q' \\" } },
+        .{ "${XXX:-$PWD}xx ${XXX:-${YYY:-yyy}}", .{ .is = "/homexx yyy" } },
+        .{ "${XXX:-\"x }\"} ${XXX:-'$PWD'}", .{ .is = "x } $PWD" } },
+        .{ "${XXX:-\\${PWD}z}", .{ .is = "${PWDz}" } },
+        .{ "${NULL-a}|${NULL:-a}|${XXX-a}", .{ .is = "|a|a" } },
+        .{ "${NULL+a}|${NULL:+a}|${XXX+a}|${PWD:+$S}", .{ .is = "a|||a  b" } },
+        .{ "${NULL?no}|${PWD:?no}", .{ .is = "|/home" } },
+        .{ "${XXX?}", .{ .refused = "XXX: is not allowed to be unset" } },
+        .{ "${NULL:?}", .{ .refused = "NULL: is not allowed to be empty" } },
+        .{ "${XXX:?set $PWD}", .{ .refused = "XXX: set /home" } },
+        .{ "${V%-*} ${V%%.*} ${V#*.} ${V##*.}", .{ .is = "1.2.3 1 2.3-rc.1 1" } },
+        .{ "${LIB##*/} ${LIB%/*} ${LIB#nothing} ${LIB%}", .{ .is = "x.so /usr/local/lib /usr/local/lib/x.so /usr/local/lib/x.so" } },
+        .{ "${STARS#a\\*} ${STARS#'a*'} ${STARS%?\\?}", .{ .is = "b? *b? a*" } },
+        .{ "${KOREAN#?} ${KOREAN%어}", .{ .is = "국어 한국" } },
+        .{ "${LIB/lib/LIB} ${LIB//\\//_} ${LIB/l*/$PWD}", .{ .is = "/usr/local/LIB/x.so _usr_local_lib_x.so /usr//home" } },
+        .{ "${V/.*/!} ${V//[/x} ${V/1/\\/} ${V//./}", .{ .is = "1! 1.2.3-rc.1 \\/.2.3-rc.1 123-rc1" } },
+        .{ "${V//*/x} ${NULL//*/x} ${XXX/a/b}", .{ .is = "x x " } },
+        .{ "${}", .{ .refused = "bad substitution" } },
+        .{ "${{PWD}", .{ .refused = "bad substitution" } },
+        .{ "${:-b}", .{ .refused = "bad substitution" } },
+        .{ "${PWD", .{ .refused = "missing '}'" } },
+        .{ "${XXX:-a", .{ .refused = "missing '}'" } },
+        .{ "${V//x}", .{ .refused = "missing '/'" } },
+        .{ "${.}", .{ .refused = "unsupported modifier (.)" } },
+        .{ "${XXX:YYY}", .{ .refused = "unsupported modifier (:Y)" } },
+        .{ "${PWD:=0}", .{ .refused = "unsupported modifier (:=)" } },
+        .{ "${PWD:#a}", .{ .refused = "unsupported modifier (:#)" } },
+        .{ "${PWD^^}", .{ .refused = "unsupported modifier (^)" } },
+        .{ "${V#\\a}", .{ .refused = "invalid pattern" } },
+        // Refused here alone: Docker takes the letter into the name, and the `$1` for a group.
+        .{ "$PWD한", .{ .refused = "not ASCII" } },
+        .{ "${V//1/\\$1}", .{ .refused = "not native yet" } },
+    };
+    var f: FixedBases = .{ .arena = arena, .config = .{ .rootfs = "", .env = &.{
+        "PWD=/home",      "NULL=",
+        "KOREAN=한국어",
+        "S=a  b",         "V=1.2.3-rc.1",
+        "STARS=a*b?",     "LIB=/usr/local/lib/x.so",
+        "QUOTED=\"q' \\",
+    } } };
+    var ctx: Fixed = .{};
+    var failed: usize = 0;
+    for (cases) |c| {
+        const ins = (try parse(arena, try std.fmt.allocPrint(arena, "FROM a\nLABEL v {s}", .{c[0]}))).ok;
+        const got: []const u8 = switch (try plan(arena, ins, f.bases(), &.{}, ctx.context())) {
+            .ok => |p| p.stages[0].config.labels[0].value,
+            .refused => |r| r.why,
+        };
+        const as_docker = switch (c[1]) {
+            .is => |want| std.mem.eql(u8, want, got),
+            .refused => |why| std.mem.startsWith(u8, got, "failed to process") and std.mem.indexOf(u8, got, why) != null,
+        };
+        if (as_docker) continue;
+        std.debug.print("{s}: got {s}\n", .{ c[0], got });
+        failed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "plan: an instruction is split into words before its variables are expanded" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena };
+    var ctx: Fixed = .{};
+    const p = try planOf(arena,
+        \\FROM a
+        \\ENV S="a  b=c" Q='"'
+        \\ENV ONE=$S TWO="$Q" "$S"=$S
+        \\ENV LEGACY  "q" $S  end
+        \\LABEL l=$S
+        \\ARG ARGS=$S LATER=$ARGS-x
+        \\WORKDIR "/w x/$S"
+        \\USER "nobody"
+        \\COPY --chown="$S" --chmod='6${NONE}44' $S "/d/$S/"
+        \\COPY ["$S", "'/e'/"]
+    , &f, &ctx);
+    const st = p.stages[0];
+    const env = [_][]const u8{ "S=a  b=c", "Q=\"", "ONE=a  b=c", "TWO=\"", "a  b=c=a  b=c", "LEGACY=q a  b=c  end" };
+    try std.testing.expectEqualDeep(@as([]const []const u8, &env), st.config.env);
+    try std.testing.expectEqualStrings("a  b=c", st.config.labels[0].value);
+    try std.testing.expectEqualStrings("a  b=c", lookup(st.vars, "ARGS").?);
+    try std.testing.expectEqualStrings("a  b=c-x", lookup(st.vars, "LATER").?);
+    try std.testing.expectEqualStrings("/w x/a  b=c", st.config.workdir);
+    try std.testing.expectEqualStrings("nobody", st.config.user);
+    const copied = st.steps[7].op.copy;
+    try std.testing.expectEqualStrings("a  b=c", copied.chown);
+    try std.testing.expectEqual(@as(?u32, 0o644), copied.chmod);
+    try std.testing.expectEqualStrings("a  b=c", copied.sources[0].path);
+    try std.testing.expectEqualStrings("/d/a  b=c/", copied.dest);
+    try std.testing.expectEqualStrings("/e/", st.steps[8].op.copy.dest);
+}
+
+test "plan: ARG and ENV of one name: the later one wins, and a stage has the ARGs of the one it starts from" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var f: FixedBases = .{ .arena = arena, .config = .{ .rootfs = "", .env = &.{"BASE=1"} } };
+    var ctx: Fixed = .{};
+    const p = try planOf(arena,
+        \\ARG REPO=alpine
+        \\ARG REF="${REPO}:3.22"
+        \\FROM $REF AS one
+        \\ARG BASE=2 Z=1 UNSET
+        \\RUN true
+        \\ENV Z=3
+        \\RUN true
+        \\ARG Y=4
+        \\FROM one
+        \\RUN echo ${UNSET-unset}
+    , &f, &ctx);
+    try std.testing.expectEqualStrings("alpine:3.22", f.asked.items[0]);
+    const one = p.stages[0].steps;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "BASE=2", "Z=1" }), one[1].op.run.env);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "BASE=2", "Z=3" }), one[3].op.run.env);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "BASE=1", "Z=3" }), p.stages[0].config.env);
+    // The image's env again, over an ARG of its name.
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "BASE=1", "Z=3", "Y=4" }), p.stages[1].steps[0].op.run.env);
+
+    // A build's value is taken as it is, and the default it replaces is not read.
+    const args = [_]Var{.{ .name = "V", .value = "$BASE \"q\"" }};
+    const ins = (try parse(arena, "FROM a\nARG V=${bad:=default}\nRUN true")).ok;
+    const given = (try plan(arena, ins, f.bases(), &args, ctx.context())).ok;
+    try std.testing.expectEqualStrings("V=$BASE \"q\"", given.stages[0].steps[1].op.run.env[1]);
+}
+
+test "parse: a continuation keeps the spaces its lines start with, and ends at a doubled backslash" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const T = struct { []const u8, []const u8 };
+    for ([_]T{
+        .{ "RUN echo a\\\n  b", "echo a  b" },
+        .{ "RUN echo a\\\nb", "echo ab" },
+        .{ "RUN apk add curl\\\n\tjq", "apk add curl\tjq" },
+        .{ "RUN echo a \\ \t\n    # dropped\n\n  && b", "echo a   && b" },
+        .{ "RUN echo a \\\r\n  b\r", "echo a   b" },
+        .{ "RUN echo '\\\n  if x:\\\n    y'", "echo '  if x:    y'" },
+        .{ "RUN echo a\\\\\nRUN b", "echo a\\\\" },
+        .{ "\\\n  RUN a", "a" },
+        .{ "RUN a \\", "a" },
+    }) |t| {
+        const ins = (try parse(arena, try std.fmt.allocPrint(arena, "FROM a\n{s}", .{t[0]}))).ok;
+        try std.testing.expectEqualStrings(t[1], ins[1].text);
+    }
+    const crlf = (try parse(arena, "FROM a\r\nCOPY <<EOF /f\r\nline\r\nEOF\r\n")).ok;
+    try std.testing.expectEqualStrings("line\r\n", crlf[1].heredocs[0].body);
+    try std.testing.expect((try parse(arena, "\xef\xbb\xbfFROM a")) == .ok);
+}
+
 test "plan: what a Dockerfile does not do natively is refused, with the line's reason" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
@@ -2466,6 +2627,19 @@ test "plan: what a Dockerfile does not do natively is refused, with the line's r
         .{ "FROM a\nADD https://github.com/o/r.git#v1 /r", "git repository" },
         .{ "FROM a\nADD ftp://example.com/x /r", "only http and https" },
         .{ "FROM a\nCOPY ../secret /x", "outside the build context" },
+        .{ "ARG S=b\nFROM a\nCOPY --from=$S /f /f", "a variable in `COPY --from`" },
+        .{ "FROM a\nENV A=b c", "can't find = in `c`" },
+        .{ "FROM a\nENV A", "has no value" },
+        .{ "FROM a\nLABEL =b", "has no name" },
+        .{ "FROM a\nENV --unset A", "`--unset` is not native" },
+        .{ "FROM a\nCMD --init x", "`--init` is not native" },
+        .{ "FROM a\nWORKDIR", "needs a directory" },
+        .{ "FROM a\nWORKDIR \"/a", "never closed" },
+        .{ "FROM a\nCOPY f \"/a b\"", "never closed" },
+        .{ "FROM a\nCOPY <<EOF /f\n${X^}\nEOF", "the heredoc `EOF`: unsupported modifier" },
+        .{ "FROM a\nCMD [\"a\", 1]", "something other than strings" },
+        .{ "FROM a\nCOPY --chown=1 [\"a\", null]", "something other than strings" },
+        .{ "FROM ${NONE}", "an empty name" },
         .{ "FROM a\nCOPY a b /dir", "ends with /" },
         .{ "FROM a\nRUN --mount=target=/c make", "type=bind" },
         .{ "FROM a\nRUN --mount=type=ssh make", "type=ssh" },
@@ -3630,11 +3804,13 @@ test "allocation failures: a Dockerfile parsed, substituted and planned" {
             defer arena.deinit();
             _ = try parse(arena.allocator(), text);
         }
-        fn substituteOnly(a: Allocator, text: []const u8) !void {
+        fn expandOnly(a: Allocator, text: []const u8) !void {
             var arena: af.Scratch = .init(a);
             defer arena.deinit();
             const vars = [_]Var{ .{ .name = "A", .value = "x" }, .{ .name = "E", .value = "" } };
-            _ = try substitute(arena.allocator(), text, &vars);
+            var why: []const u8 = "";
+            _ = words.expand(arena.allocator(), text, &vars, .removed, &why) catch |e|
+                if (e == error.OutOfMemory) return error.OutOfMemory;
         }
         /// Plans what parses; a Dockerfile that refuses does so with or without memory.
         fn planned(a: Allocator, text: []const u8) !void {
@@ -3669,8 +3845,8 @@ test "allocation failures: a Dockerfile parsed, substituted and planned" {
         try af.checkOne(S.parseOnly, .{text});
         try af.checkOne(S.planned, .{text});
     }
-    for ([_][]const u8{ "$A ${A}- ${E:-z} ${A:+w} ${E:+no}- \\$A $", "${A:-${E:-deep}}", "${unclosed" }) |text|
-        try af.checkOne(S.substituteOnly, .{text});
+    for ([_][]const u8{ "$A ${A}- ${E:-z} ${A:+w} ${E:+no}- \\$A $", "${A:-${E:-deep}}", "'q'\"$A\"${A%?}${A//x/y}", "${unclosed" }) |text|
+        try af.checkOne(S.expandOnly, .{text});
 }
 
 test "plan: a reference pinned by digest (name:tag@sha256) is asked for whole, in FROM, an ARG and COPY --from" {
