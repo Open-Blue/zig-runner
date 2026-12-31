@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: 'A replayed step no longer mixes the results of two runs of the step before it, and a step that points into the tool cache no longer runs over what it left last time.'
+time: 2026-12-31T11:00:00-05:00
+custom:
+    PR: "1053"
