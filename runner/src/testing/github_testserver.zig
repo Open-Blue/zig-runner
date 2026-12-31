@@ -120,6 +120,10 @@ pub const Server = struct {
     oauth_body: []const u8,
     /// How many runner registrations (/actions/runner-registration) answer 503 first.
     registration_down: u32,
+    /// The statuses /run/completejob answers with, in turn, the last one repeated; for an empty one
+    /// the connection is closed unanswered. Its requests are counted in `completes`.
+    complete_answers: []const []const u8,
+    completes: std.atomic.Value(u32),
     /// The Actions queue the /repos/o/r/actions/runs paths answer with (set before the requests).
     actions: Actions,
     /// Requests to those paths so far.
@@ -147,6 +151,8 @@ pub const Server = struct {
         s.oauth_status = "404 Not Found";
         s.oauth_body = "";
         s.registration_down = 0;
+        s.complete_answers = &.{"200 OK"};
+        s.completes = .init(0);
         s.runner_deletes = .init(0);
         s.actions = .{};
         s.actions_calls = .init(0);
@@ -443,6 +449,10 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
             ) catch return .close;
             respond(out, "201 Created", null, body);
         }
+    } else if (std.mem.startsWith(u8, path, "/run/completejob?")) {
+        const status = s.complete_answers[@min(s.completes.fetchAdd(1, .acq_rel), s.complete_answers.len - 1)];
+        if (status.len == 0) return .close;
+        respond(out, status, null, "{}");
     } else if (std.mem.eql(u8, path, "/oauth-token")) {
         respond(out, s.oauth_status, null, s.oauth_body);
     } else if (s.registration_down > 0 and std.mem.eql(u8, path, "/actions/runner-registration")) {

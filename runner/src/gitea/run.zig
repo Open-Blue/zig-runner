@@ -188,10 +188,11 @@ fn runTask(c: loop.Runner, client: client_mod.Client, t: client_mod.Task) !void 
             pumping = null;
         }
         if (!reporter.finished) {
+            reporter.hurry = canceled;
             if (canceled)
                 reporter.finish(c.arena, .cancelled, noSteps, &.{}) catch |f|
                     std.log.debug("gitea: task {d}: cancelled, and not reported so: {s}", .{ t.id, @errorName(f) })
-            else
+            else if (!reporter.concluded)
                 try reporter.finish(c.arena, .failure, noSteps, &.{});
         }
         return e;
