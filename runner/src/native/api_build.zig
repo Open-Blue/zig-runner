@@ -44,7 +44,7 @@ pub const Builds = struct {
     stopping: std.atomic.Value(bool) = .init(false),
 
     pub fn builder(x: *Builds) docker_api.Builder {
-        return .{ .ptr = x, .buildFn = build };
+        return .{ .ptr = x, .buildFn = build, .stopping = &x.stopping };
     }
 
     /// The job thread waits on a sandbox from now on: builds may run, on `b`.

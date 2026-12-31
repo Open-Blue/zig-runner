@@ -31,10 +31,11 @@
 //! The server never hangs and never trusts the client: a connection is one thread (at most
 //! `Limits.max_connections` at a time, the next is told 503), every wait is a `poll` with a
 //! deadline (a request's head must arrive within `header_ms` of its first byte, a kept connection
-//! may idle `idle_ms`, a write may take `write_ms`), a request head is at most `header_bytes`, a
-//! malformed one gets 400 and a closed connection, and the body of a request is never held: it is
-//! read and dropped (up to `drain_bytes` or `drain_ms`) after the answer, which closes the
-//! connection. `stop` wakes every thread through one eventfd and joins them all.
+//! may idle `idle_ms`, a write may take `write_ms`, except a stream's, which waits for its reader:
+//! `sendStream`), a request head is at most `header_bytes`, a malformed one gets 400 and a closed
+//! connection, and the body of a request is never held: it is read and dropped (up to
+//! `drain_bytes` or `drain_ms`) after the answer, which closes the connection. `stop` wakes every
+//! thread through one eventfd and joins them all.
 //!
 //! The socket is made `0666`: a step's user is another one of the host's (a user namespace's), and
 //! what protects it is that only the job's own steps have it in their root, and the job's
@@ -95,7 +96,7 @@ pub const Limits = struct {
     header_ms: u32 = 10_000,
     /// A connection kept open between requests.
     idle_ms: u32 = 15_000,
-    /// One write of an answer, every wait in it together.
+    /// One write of an answer, every wait in it together. Not of a stream (`sendStream`).
     write_ms: u32 = 10_000,
     /// What of a request's body is read and dropped after the answer, and how long that may take.
     drain_bytes: usize = 8 * 1024 * 1024,
@@ -241,6 +242,8 @@ pub const Built = union(enum) {
 pub const Builder = struct {
     ptr: *anyopaque,
     buildFn: *const fn (ptr: *anyopaque, a: Allocator, req: BuildRequest, progress: Progress) anyerror!Built,
+    /// Set when the job waits for what runs to return: its progress waits for no reader then.
+    stopping: ?*const std.atomic.Value(bool) = null,
 };
 
 /// Registry credentials from `X-Registry-Auth` (`docker login`'s, for a pull).
@@ -294,6 +297,8 @@ pub const Laid = union(enum) {
 /// (`api_run.zig`); a fake in the tests.
 pub const Runner = struct {
     ptr: *anyopaque,
+    /// As the `Builder`'s.
+    stopping: ?*const std.atomic.Value(bool) = null,
     /// The image `ref` fetched (its progress said on `progress`): the image to index as the
     /// job's, or why not.
     pullFn: *const fn (ptr: *anyopaque, a: Allocator, ref: []const u8, auth: ?Auth, progress: Progress) anyerror!Built,
@@ -873,19 +878,42 @@ fn waitFor(s: *const Server, fd: linux.fd_t, events: i16, deadline: u64) Wait {
     }
 }
 
+/// All of `bytes`, however long the client takes to read, as Docker's daemon waits: `docker logs`
+/// into a pager stops reading for as long as its user does. Ended by the client going or the
+/// server's stop.
+fn sendStream(s: *Server, fd: linux.fd_t, bytes: []const u8) error{Gone}!void {
+    sendBefore(s, fd, bytes, std.math.maxInt(u64), null) catch return error.Gone;
+}
+
 /// All of `bytes`, in `write_ms`.
 fn sendAll(s: *Server, fd: linux.fd_t, bytes: []const u8, write_ms: u32) error{ Timeout, Gone }!void {
-    const deadline = nowMs() + write_ms;
+    return sendBefore(s, fd, bytes, nowMs() + write_ms, null);
+}
+
+const stopping_look_ms = 100;
+
+/// All of `bytes` by `deadline`; once `stopping` is set, only what the client takes at once.
+fn sendBefore(
+    s: *Server,
+    fd: linux.fd_t,
+    bytes: []const u8,
+    deadline: u64,
+    stopping: ?*const std.atomic.Value(bool),
+) error{ Timeout, Gone }!void {
     var off: usize = 0;
     while (off < bytes.len) {
         const rc = linux.sendto(fd, bytes[off..].ptr, bytes.len - off, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
         switch (linux.errno(rc)) {
             .SUCCESS => off += rc,
             .INTR => {},
-            .AGAIN => switch (waitFor(s, fd, linux.POLL.OUT, deadline)) {
-                .ready => {},
-                .timeout => return error.Timeout,
-                .stopped, .gone => return error.Gone,
+            .AGAIN => {
+                if (stopping) |x| if (x.load(.acquire)) return error.Gone;
+                const until = if (stopping != null) @min(deadline, nowMs() + stopping_look_ms) else deadline;
+                switch (waitFor(s, fd, linux.POLL.OUT, until)) {
+                    .ready => {},
+                    .timeout => if (until == deadline) return error.Timeout,
+                    .stopped, .gone => return error.Gone,
+                }
             },
             else => return error.Gone,
         }
@@ -1554,7 +1582,7 @@ fn buildOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []cons
         w.interface.flush() catch return try failure(a, 500, "the build context could not be written");
     }
     if (unpackContext(s, a, tar_path, dir_path)) |why| return try failure(a, 400, why);
-    var stream: BuildStream = .{ .s = s, .fd = fd };
+    var stream: BuildStream = .{ .s = s, .fd = fd, .stopping = s.cfg.builder.?.stopping };
     defer stream.deinit();
     if (!stream.begin()) return null;
     // From here the answer is the stream: whatever fails is said in it, never a second answer.
@@ -1838,6 +1866,8 @@ pub fn unpackContext(s: *Server, a: Allocator, tar_path: []const u8, dir: []cons
 const BuildStream = struct {
     s: *Server,
     fd: linux.fd_t,
+    /// The `Builder`'s or the `Runner`'s.
+    stopping: ?*const std.atomic.Value(bool),
     ok: bool = true,
     arena: ?std.heap.ArenaAllocator = null,
 
@@ -1855,7 +1885,7 @@ const BuildStream = struct {
 
     fn raw(st: *BuildStream, bytes: []const u8) void {
         if (!st.ok) return;
-        sendAll(st.s, st.fd, bytes, st.s.cfg.limits.write_ms) catch {
+        sendBefore(st.s, st.fd, bytes, std.math.maxInt(u64), st.stopping) catch {
             st.ok = false;
         };
     }
@@ -2291,7 +2321,7 @@ fn serveEvents(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handof
         if (asked.until) |to| {
             if (now > to) {
                 // The end of the answer: a client that has gone misses nothing.
-                sendAll(s, fd, "0\r\n\r\n", s.cfg.limits.write_ms) catch return;
+                sendStream(s, fd, "0\r\n\r\n") catch return;
                 return;
             }
             ms = std.math.lossyCast(i32, @divFloor(to - now, std.time.ns_per_ms) + 1);
@@ -2322,7 +2352,7 @@ fn notAMoment(a: Allocator, key: []const u8, text: []const u8) ![]const u8 {
 }
 
 fn sendChunk(s: *Server, fd: linux.fd_t, a: Allocator, bytes: []const u8) !void {
-    try sendAll(s, fd, try std.fmt.allocPrint(a, "{x}\r\n{s}\r\n", .{ bytes.len, bytes }), s.cfg.limits.write_ms);
+    try sendStream(s, fd, try std.fmt.allocPrint(a, "{x}\r\n{s}\r\n", .{ bytes.len, bytes }));
 }
 
 /// Docker's state words and times, as `docker inspect` gives them.
@@ -3421,8 +3451,8 @@ fn serveExecStart(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Han
             st.lock(s.io);
             if (st.findExec(&id)) |x| x.state = .done;
             st.unlock(s.io);
-            sendAll(s, fd, &head, s.cfg.limits.write_ms) catch return;
-            sendAll(s, fd, text, s.cfg.limits.write_ms) catch return;
+            sendStream(s, fd, &head) catch return;
+            sendStream(s, fd, text) catch return;
         },
         .dial_stdio => buildkit.serveExecStream(s, fd, src.buf[src.head..src.tail], env),
     }
@@ -3799,12 +3829,12 @@ fn relayRead(s: *Server, fd: linux.fd_t, which: *linux.fd_t, buf: []u8, stream: 
     if (stream != 0) {
         var head: [8]u8 = .{ stream, 0, 0, 0, 0, 0, 0, 0 };
         std.mem.writeInt(u32, head[4..8], std.math.lossyCast(u32, n), .big);
-        sendAll(s, fd, &head, s.cfg.limits.write_ms) catch {
+        sendStream(s, fd, &head) catch {
             client_out.* = false;
             return true;
         };
     }
-    sendAll(s, fd, buf[0..n], s.cfg.limits.write_ms) catch {
+    sendStream(s, fd, buf[0..n]) catch {
         client_out.* = false;
     };
     return true;
@@ -4199,8 +4229,8 @@ fn sendStamped(s: *Server, fd: linux.fd_t, raw: bool, f: LogFrame, bytes: []cons
         rest = rest[line.len..];
         const at: []const u8 = if (mid_line.*) "" else stamp;
         const space: []const u8 = if (mid_line.*) "" else " ";
-        if (!raw) try sendAll(s, fd, &streamHead(f.stream, at.len + space.len + line.len), s.cfg.limits.write_ms);
-        for ([_][]const u8{ at, space, line }) |part| if (part.len > 0) try sendAll(s, fd, part, s.cfg.limits.write_ms);
+        if (!raw) try sendStream(s, fd, &streamHead(f.stream, at.len + space.len + line.len));
+        for ([_][]const u8{ at, space, line }) |part| if (part.len > 0) try sendStream(s, fd, part);
         mid_line.* = line[line.len - 1] != '\n';
     }
 }
@@ -4240,13 +4270,13 @@ fn streamFrames(s: *Server, fd: linux.fd_t, c: *docker_containers.Container, opt
                 from += i;
             }
             if (from >= body_end) continue;
-            if (!opts.raw and !opts.timestamps) sendAll(s, fd, &streamHead(head.stream, body_end - from), s.cfg.limits.write_ms) catch return;
+            if (!opts.raw and !opts.timestamps) sendStream(s, fd, &streamHead(head.stream, body_end - from)) catch return;
             while (from < body_end) {
                 const got = docker_containers.readLog(c, &buf, from, body_end);
                 if (got.len == 0) return;
                 if (opts.timestamps) {
                     sendStamped(s, fd, opts.raw, head, got, &mid_line[head.stream - 1]) catch return;
-                } else sendAll(s, fd, got, s.cfg.limits.write_ms) catch return;
+                } else sendStream(s, fd, got) catch return;
                 from += got.len;
             }
         }
@@ -4394,7 +4424,7 @@ fn pullOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, query: []const
     const name = try a.dupe(u8, docker_images.normalize(&buf, ref) catch
         return try failure(a, 400, try std.fmt.allocPrint(a, "invalid reference format: {s}", .{try cleanText(a, ref, 300)})));
     _ = s.counters.pulls.fetchAdd(1, .acq_rel);
-    var stream: BuildStream = .{ .s = s, .fd = fd };
+    var stream: BuildStream = .{ .s = s, .fd = fd, .stopping = runner.stopping };
     defer stream.deinit();
     if (!stream.begin()) return null;
     const colon = std.mem.lastIndexOfScalar(u8, name, ':').?;
@@ -4497,7 +4527,7 @@ fn pushOf(s: *Server, fd: linux.fd_t, a: Allocator, req: Request, h: Handoff) !?
         "exist locally with the tag: {s}", .{one[0..std.mem.lastIndexOfScalar(u8, one, ':').?]}));
     const ref = registry.parseRef(a, tags[0].name) catch return try failure(a, 400, invalid);
 
-    var stream: BuildStream = .{ .s = s, .fd = fd };
+    var stream: BuildStream = .{ .s = s, .fd = fd, .stopping = runner.stopping };
     defer stream.deinit();
     if (!stream.begin()) return null;
     stream.send(.{ .status = try std.fmt.allocPrint(a, "The push refers to repository [{s}/{s}]", .{
@@ -4649,15 +4679,14 @@ fn saveOf(s: *Server, fd: linux.fd_t, a: Allocator, h: Handoff) !?Answer {
     if (!sendHead(s, fd, a, 200, "application/x-tar", "Transfer-Encoding: chunked\r\nConnection: close\r\n")) return null;
     var buf: [64 * 1024]u8 = undefined;
     var out: ChunkedOut = .init(s, fd, &buf);
-    // A tar cut short is all a client gone or stalled can be told: no last chunk, so it is no tar.
+    // A tar cut short is all a client can be told: no last chunk, so it is no tar.
     l.write(&out.interface) catch return null;
     out.interface.flush() catch return null;
-    sendAll(s, fd, "0\r\n\r\n", s.cfg.limits.write_ms) catch return null;
+    sendStream(s, fd, "0\r\n\r\n") catch return null;
     return null;
 }
 
-/// A chunked answer's body as a writer: each buffer's worth one chunk, sent in the server's
-/// write time.
+/// A chunked answer's body as a writer: each buffer's worth one chunk.
 const ChunkedOut = struct {
     s: *Server,
     fd: linux.fd_t,
@@ -4672,10 +4701,9 @@ const ChunkedOut = struct {
         if (bytes.len == 0) return;
         var head: [20]u8 = undefined;
         const h = std.fmt.bufPrint(&head, "{x}\r\n", .{bytes.len}) catch return error.WriteFailed;
-        const limit = c.s.cfg.limits.write_ms;
-        sendAll(c.s, c.fd, h, limit) catch return error.WriteFailed;
-        sendAll(c.s, c.fd, bytes, limit) catch return error.WriteFailed;
-        sendAll(c.s, c.fd, "\r\n", limit) catch return error.WriteFailed;
+        sendStream(c.s, c.fd, h) catch return error.WriteFailed;
+        sendStream(c.s, c.fd, bytes) catch return error.WriteFailed;
+        sendStream(c.s, c.fd, "\r\n") catch return error.WriteFailed;
     }
 
     fn drainOut(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -6684,7 +6712,12 @@ const FakeRun = struct {
 /// A server with a fake runner, a job directory for its containers, and the test images `x:1`
 /// (whose command is `sh -c 'echo hi'`) and `sleeper:1`.
 fn startRunning(fr: *FakeRunner) !Fixture {
+    return startRunningWith(fr, test_cfg.limits);
+}
+
+fn startRunningWith(fr: *FakeRunner, limits: Limits) !Fixture {
     var cfg = test_cfg;
+    cfg.limits = limits;
     cfg.runner = fr.runner();
     var f: Fixture = .{ .tmp = std.testing.tmpDir(.{}), .path = "", .server = undefined };
     errdefer f.tmp.cleanup();
@@ -6743,6 +6776,155 @@ fn demux(a: Allocator, bytes: []const u8) ![]const u8 {
     }
     if (rest.len != 0) return error.TestUnexpectedResult;
     return out.items;
+}
+
+/// A client that reads nothing for longer than an answer's write may take, then all there is.
+fn readLate(a: Allocator, fd: linux.fd_t) ![]const u8 {
+    try testing.io.sleep(.fromMilliseconds(5 * short_write_ms), .awake);
+    return readUntil(a, fd, "never sent");
+}
+
+const short_write_ms = 100;
+const short_writes: Limits = short: {
+    var l = test_cfg.limits;
+    l.write_ms = short_write_ms;
+    break :short l;
+};
+/// More than a socket holds unread, each line in a write of its own.
+const many_lines = 4_000;
+
+fn textOf(a: Allocator, frames: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rest = frames;
+    while (rest.len > 0) {
+        if (rest.len < 8) return error.TestUnexpectedResult;
+        const n = std.mem.readInt(u32, rest[4..8], .big);
+        if (rest.len < 8 + n) return error.TestUnexpectedResult;
+        try out.appendSlice(a, rest[8..][0..n]);
+        rest = rest[8 + n ..];
+    }
+    return out.items;
+}
+
+test "docker api: a client slow to read gets a container's logs whole" {
+    var fr: FakeRunner = .{};
+    var f = try startRunningWith(&fr, short_writes);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const made = try createWith(f.path, a, "?name=many", std.fmt.comptimePrint("{{\"Image\":\"x:1\",\"Cmd\":[\"lines\",\"{d}\"]}}", .{many_lines}));
+    try testing.expectEqual(201, made.status);
+    try testing.expectEqual(204, (try call(f.path, a, "POST", "/containers/many/start")).status);
+    const waited = try ask(f.path, "POST /containers/many/wait HTTP/1.1\r\nHost: x\r\n\r\n", 60_000);
+    testing.allocator.free(waited.text);
+    for ([_][]const u8{ "", "&timestamps=1" }) |more| {
+        const fd = try connect(f.path);
+        defer _ = linux.close(fd);
+        const req = try std.fmt.allocPrint(a, "GET /containers/many/logs?stdout=1{s} HTTP/1.1\r\nHost: x\r\n\r\n", .{more});
+        _ = linux.sendto(fd, req.ptr, req.len, linux.MSG.NOSIGNAL, null, 0);
+        const text = try textOf(a, bodyOf(try readLate(a, fd)));
+        try testing.expectEqual(many_lines, std.mem.count(u8, text, "\n"));
+    }
+    _ = f.finish();
+}
+
+test "docker api: a client slow to read gets an exec's output whole, and then its code" {
+    var fr: FakeRunner = .{};
+    var f = try startRunningWith(&fr, short_writes);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer _ = linux.close(pair[0]);
+    var exec: SlowExec = .{ .s = f.server, .fd = pair[1] };
+    const th = try std.Thread.spawn(.{}, SlowExec.run, .{&exec});
+    const frames = readLate(a, pair[0]);
+    th.join();
+    try testing.expectEqual(3, exec.code);
+    try testing.expectEqual(1_000_000, (try textOf(a, try frames)).len);
+    _ = f.finish();
+}
+
+const SlowExec = struct {
+    s: *Server,
+    fd: linux.fd_t,
+    script: []const u8 = "head -c 1000000 /dev/zero; exit 3",
+    code: i32 = -1,
+
+    fn run(e: *SlowExec) void {
+        defer _ = linux.close(e.fd);
+        var child = std.process.spawn(testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", e.script },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }) catch return;
+        e.code = relayExec(e.s, e.fd, &child, "", false);
+    }
+};
+
+test "docker api: a stream nobody reads ends when its client goes, and when the server stops" {
+    var fr: FakeRunner = .{};
+    var f = try startRunningWith(&fr, short_writes);
+    var finished = false;
+    errdefer if (!finished) {
+        _ = f.finish();
+    };
+    var pairs: [2][2]i32 = undefined;
+    var execs: [2]SlowExec = undefined;
+    var threads: [2]std.Thread = undefined;
+    for (&pairs, &execs, &threads) |*pair, *e, *th| {
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, pair)));
+        e.* = .{ .s = f.server, .fd = pair[1] };
+        th.* = try std.Thread.spawn(.{}, SlowExec.run, .{e});
+    }
+    try testing.io.sleep(.fromMilliseconds(5 * short_write_ms), .awake);
+    // Its client gone, the exec runs on to its end.
+    _ = linux.close(pairs[0][0]);
+    threads[0].join();
+    try testing.expectEqual(3, execs[0].code);
+    const v: u64 = 1;
+    _ = linux.write(f.server.wake_fd, std.mem.asBytes(&v).ptr, @sizeOf(u64));
+    threads[1].join();
+    _ = linux.close(pairs[1][0]);
+    finished = true;
+    _ = f.finish();
+}
+
+test "docker api: a build whose client reads nothing returns when the step that let it in ends" {
+    const Backend = @import("Backend.zig");
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer for (pair) |fd| {
+        _ = linux.close(fd);
+    };
+    var backend: Backend = undefined;
+    var gate: @import("api_build.zig").Builds = .{ .io = testing.io };
+    gate.open(&backend);
+    var build: struct {
+        gate: *@import("api_build.zig").Builds,
+        st: BuildStream,
+
+        fn run(b: *@This()) void {
+            defer b.gate.leave();
+            if (b.st.begin()) b.st.say(&@as([1_000_000]u8, @splat('x')));
+        }
+    } = .{ .gate = &gate, .st = .{ .s = f.server, .fd = pair[1], .stopping = gate.builder().stopping } };
+    defer build.st.deinit();
+    try testing.expect(gate.enter() != null);
+    const th = try std.Thread.spawn(.{}, @TypeOf(build).run, .{&build});
+    try testing.io.sleep(.fromMilliseconds(5 * short_write_ms), .awake);
+    try testing.expect(build.st.ok);
+    gate.close();
+    th.join();
+    try testing.expect(!build.st.ok);
+    _ = f.finish();
 }
 
 test "docker api: docker run as the CLI makes it: create, attach, wait, start; the output in Docker's frames, the exit code" {
