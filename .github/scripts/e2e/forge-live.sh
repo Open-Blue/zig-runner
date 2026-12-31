@@ -154,6 +154,7 @@ set -e
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /etc/apt/apt.conf.d
 printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\nAcquire::http::Timeout "20";\n' >/etc/apt/apt.conf.d/99zr-live
+cp -a /etc/apt /tmp/apt-own
 if [ -n "${APT_MIRROR:-}" ]; then
 	for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
 		[ -f "$f" ] && sed -i -E "s#https?://[A-Za-z0-9.]*(archive|security)[.]ubuntu[.]com/ubuntu/?#$APT_MIRROR#g" "$f"
@@ -168,12 +169,20 @@ grep -hE '^(URIs:|deb )' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/
 for h in archive.ubuntu.com security.ubuntu.com; do
 	say "forge-live: $h resolves (IPv4) to: $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u | tr '\n' ' ')"
 done
-apt_log=$(mktemp)
-apt-get update -q >"$apt_log" 2>&1 && apt-get install -y -q nftables iproute2 util-linux procps ca-certificates git >>"$apt_log" 2>&1 || {
-	say "forge-live: apt failed in the container; its output:"
-	tail -n 40 "$apt_log" | tee -a /out/apt-facts
-	exit 1
+packages="nftables iproute2 util-linux procps ca-certificates git"
+fetch() {
+	timeout -k 5 "$1" bash -c "apt-get update -q --error-on=any && apt-get install -y -q --download-only $packages" >/tmp/apt.log 2>&1 && return
+	say "forge-live: apt fetched no packages from $2 (it gets $1 s); its output:"
+	tail -n 20 /tmp/apt.log | tee -a /out/apt-facts
+	return 1
 }
+if [ -z "${APT_MIRROR:-}" ] || ! fetch 90 "$APT_MIRROR"; then
+	cp -a /tmp/apt-own/. /etc/apt
+	fetch 180 "the image's own archive"
+fi
+# shellcheck disable=SC2086
+apt-get install -y -q --no-download $packages
+touch /out/apt-done
 mkdir -p /sys/fs/cgroup/init
 for p in $(</sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs || true; done
 echo "+cpu +memory +pids +io" >/sys/fs/cgroup/cgroup.subtree_control
@@ -219,11 +228,16 @@ IN
 		"$base" bash -c '/live/inner.sh >>/out/runner.log 2>&1' >/dev/null
 	for _ in $(seq 360); do
 		grep -aq "registered runner\|registered earlier" "$out/runner.log" 2>/dev/null && break
+		[[ $(docker inspect -f '{{.State.Running}}' "$runner") == true ]] || break
 		sleep 1
 	done
 	cat "$out/apt-facts" >&2 2>/dev/null || true
 	grep -aq "registered runner\|registered earlier" "$out/runner.log" || {
-		echo "forge-live: the runner did not register; its log:" >&2
+		if [[ -e $out/apt-done ]]; then
+			echo "forge-live: the runner did not register; its log:" >&2
+		else
+			echo "forge-live: apt did not install the container's packages, so no runner started; its log:" >&2
+		fi
 		tail -n 30 "$out/runner.log" >&2
 		docker logs "$runner" 2>&1 | tail -n 20 >&2
 		docker ps -a --filter "name=$runner" --format '{{.Status}}' >&2
