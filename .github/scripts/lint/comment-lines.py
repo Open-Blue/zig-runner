@@ -14,7 +14,7 @@ import sys
 PARSERS = runpy.run_path(os.path.join(os.path.dirname(__file__), "../ci/comment-only.py"))
 HEADER_LINES = 1
 COMMENT = re.compile(r"\s*#")
-TRACKED = ["*.yml", "*.yaml", "*.sh", ".githooks/pre-commit", ".githooks/pre-push", ":!runner/vendor", ":!runner/tools/dockerfile_oracle"]
+TRACKED = ["*.yml", "*.yaml", "*.sh", ".githooks/pre-commit", ".githooks/pre-push", ":!runner/vendor", ":!.github/tools/dockerfile_oracle"]
 DIRECTIVE = re.compile(r"\s*#\s*(shellcheck|zizmor:|yaml-language-server:)")
 
 

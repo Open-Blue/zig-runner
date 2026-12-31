@@ -1,11 +1,11 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2016 # the commands run later, in check.sh, which expands them
 
-runner_code='^runner/|^\.github/scripts/(test/zig-test\.sh|build/zig-modules\.sh|lint/zlint)'
+runner_code='^runner/|^\.github/tools/|^\.github/scripts/(test/zig-test\.sh|build/zig-modules\.sh|lint/zlint)'
 shell_code='\.sh$|^\.githooks/'
 
 check pre-push "zig fmt" tags=fast,zig \
-	run='cd runner && zig fmt --check build.zig build.zig.zon src tools' \
+	run='cd runner && zig fmt --check build.zig build.zig.zon src ../.github/tools' \
 	hint='run zig fmt on the files above (the pre-commit formats what is staged)'
 
 check pre-push "build and tests" tags=slow,zig,linux group=zig show='^[0-9]+ passed;' \
@@ -81,8 +81,8 @@ check pre-push "the required check names" tags=workflows when='^\.github/workflo
 	run='.github/scripts/lint/check-names.sh' \
 	hint='a check a ruleset requires is not a job that runs on pull requests (.github/scripts/lint/check-names.sh)'
 
-check pre-push "gofmt and go vet" tags=go,lint when='^runner/tools/' \
-	run='for mod in $(grep -o "^runner/tools/[^/]*/" "$ZR_CHANGED" | sort -u); do
+check pre-push "gofmt and go vet" tags=go,lint when='^\.github/tools/' \
+	run='for mod in $(grep -o "^\.github/tools/[^/]*/" "$ZR_CHANGED" | sort -u); do
 	[ -f "$mod/go.mod" ] || continue
 	bad=$(cd "$mod" && gofmt -l .); [ -z "$bad" ] || { echo "gofmt: $mod: $bad"; exit 1; }
 	(cd "$mod" && go vet ./...) || exit 1
@@ -121,7 +121,7 @@ check pre-commit "unsafe constructs ratchet" tags=fast,zig when='^runner/src/.*\
 	run='.github/scripts/lint/unsafe-ratchet.sh --staged' \
 	hint='more unsafe casts than the baseline in what is staged: .github/scripts/lint/unsafe-ratchet.sh --staged shows which'
 
-check pre-commit "ZLint" tags=lint,zig,linux when='^runner/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/lint/zlint' \
+check pre-commit "ZLint" tags=lint,zig,linux when='^(runner|\.github/tools)/.*\.zig$|^runner/zlint\.json$|^\.github/scripts/lint/zlint' \
 	run='cd runner && ../.github/scripts/lint/zlint.sh && ../.github/scripts/lint/zlint.sh suppressed-errors' \
 	hint='a new catch {} or catch unreachable, or another finding: ../.github/scripts/lint/zlint.sh shows it (it reads the working tree)'
 

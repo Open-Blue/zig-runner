@@ -14,7 +14,7 @@ else
 	git describe --tags --always --dirty --abbrev=8 >"$scratch/version"
 	zig_modules "$scratch" "$scratch/version"
 	zig test "${modules[@]}" --test-no-exec -femit-bin="$scratch/tests"
-	zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards"
+	zig build-exe ../.github/tools/test_shards.zig -femit-bin="$scratch/test_shards"
 	"$scratch/test_shards" --names "$scratch/tests" >"$scratch/names"
 fi
 

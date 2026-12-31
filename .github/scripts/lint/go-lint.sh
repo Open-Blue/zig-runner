@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Lints the comparison tools' Go.
 set -euo pipefail
-cd "$(dirname "$0")/../../../runner/tools"
+cd "$(dirname "$0")/../../tools"
 
 staticcheck=honnef.co/go/tools/cmd/staticcheck@v0.8.2
 govulncheck=golang.org/x/vuln/cmd/govulncheck@v1.10.0
@@ -18,7 +18,7 @@ esac
 
 mapfile -t modules < <(git ls-files -- '*/go.mod' | xargs -n1 dirname)
 ((${#modules[@]} > 0)) || {
-	echo "no Go modules under runner/tools" >&2
+	echo "no Go modules under .github/tools" >&2
 	exit 1
 }
 toolchain=$(for m in "${modules[@]}"; do sed -n 's/^go \([0-9.]*\)$/\1/p' "$m/go.mod"; done | sort -V | tail -n1)

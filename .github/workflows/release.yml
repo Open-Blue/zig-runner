@@ -352,8 +352,7 @@ jobs:
       - name: Scan the Dockerfile
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src "$TRIVY_IMAGE" config \
-            --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml \
-            --skip-dirs tools/dockerfile_oracle runner/
+            --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml runner/
 
       - name: Trivy's database
         run: |

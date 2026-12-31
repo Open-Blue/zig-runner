@@ -5,8 +5,8 @@ cd "$(dirname "$0")/../../../runner"
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-zig build-exe -OReleaseSafe --dep runner -Mroot=tools/giteajobcorpus.zig -Mrunner=src/gitea_job_corpus.zig \
+zig build-exe -OReleaseSafe --dep runner -Mroot=../.github/tools/giteajobcorpus.zig -Mrunner=src/gitea_job_corpus.zig \
 	--name giteajobcorpus -femit-bin="$scratch/giteajobcorpus" &
-(cd tools/gitea-jobdiff && go run . -out "$scratch/answers.jsonl" ../../src/gitea/testdata/corpus)
+(cd ../.github/tools/gitea-jobdiff && go run . -out "$scratch/answers.jsonl" ../../../runner/src/gitea/testdata/corpus)
 wait
 "$scratch/giteajobcorpus" src/gitea/testdata/corpus "$scratch/answers.jsonl"

@@ -28,6 +28,6 @@ if ! verified &>/dev/null; then
 fi
 chmod +x "$bin"
 
-mapfile -t dockerfiles < <(git ls-files ':(glob)**/Dockerfile' ':(glob)**/Dockerfile.*' ':(glob)**/*.Dockerfile' ':(exclude)runner/tools/dockerfile_oracle')
+mapfile -t dockerfiles < <(git ls-files ':(glob)**/Dockerfile' ':(glob)**/Dockerfile.*' ':(glob)**/*.Dockerfile' ':(exclude).github/tools/dockerfile_oracle')
 "$bin" "${dockerfiles[@]}"
 echo "hadolint: ${#dockerfiles[@]} Dockerfiles, no findings"

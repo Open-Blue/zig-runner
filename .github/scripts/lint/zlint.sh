@@ -28,7 +28,8 @@ if ! verified &>/dev/null; then
 fi
 chmod +x "$bin"
 
-lint=(src tools build.zig)
+lint=(src ../.github/tools build.zig)
+in_repo() { case $1 in ../*) echo "${1#../}" ;; *) echo "runner/$1" ;; esac }
 
 suppressed_errors() {
 	local update=$1 baseline=../.github/scripts/lint/zlint-suppressed.baseline scratch status=0
@@ -72,7 +73,7 @@ suppressed_errors() {
 	if [[ -s $scratch/gone.tsv ]]; then
 		echo "In the baseline but not found (fixed, or the line edited; --update drops them):"
 		while IFS=$'\t' read -r file _ text; do
-			echo "  runner/$file: $text"
+			echo "  $(in_repo "$file"): $text"
 		done <"$scratch/gone.tsv"
 	fi
 	if [[ ! -s $scratch/new.tsv ]]; then
@@ -83,12 +84,12 @@ suppressed_errors() {
 	local line column fingerprint same
 	while IFS=$'\t' read -r file line column fingerprint text; do
 		same=$(awk -F'\t' -v f="$file" -v p="$fingerprint" '$1 == f && $4 == p' "$scratch/found.tsv" | wc -l)
-		echo "  runner/$file:$line:$column: $text" >&2
+		echo "  $(in_repo "$file"):$line:$column: $text" >&2
 		if ((same > 1)); then
 			echo "    (or another of the $same lines with this text in the file)" >&2
 		fi
 		if [[ -n ${GITHUB_ACTIONS:-} ]]; then
-			echo "::error file=runner/$file,line=$line,col=$column,title=ZLint suppressed-errors::${text//%/%25}"
+			echo "::error file=$(in_repo "$file"),line=$line,col=$column,title=ZLint suppressed-errors::${text//%/%25}"
 		fi
 	done <"$scratch/new.tsv"
 	exit 1

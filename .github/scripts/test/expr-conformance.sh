@@ -13,10 +13,10 @@ git -C "$scratch/ls" sparse-checkout set --no-cone /expressions/testdata/ >/dev/
 git -C "$scratch/ls" checkout -q FETCH_HEAD
 cases=$scratch/ls/expressions/testdata
 
-zig build-exe --dep expr -Mroot=tools/exprcorpus.zig -Mexpr=src/expr.zig --name exprcorpus \
+zig build-exe --dep expr -Mroot=../.github/tools/exprcorpus.zig -Mexpr=src/expr.zig --name exprcorpus \
 	-femit-bin="$scratch/exprcorpus"
 
-list=tools/exprcorpus-failing.txt
+list=../.github/tools/exprcorpus-failing.txt
 case ${1:-} in
 --report)
 	"$scratch/exprcorpus" "$cases"

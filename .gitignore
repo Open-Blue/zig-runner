@@ -48,21 +48,21 @@ __pycache__/
 # Zig 0.17 unpacks build.zig.zon dependencies here.
 zig-pkg/
 
-# .NET builds of runner/tools/regexdiff/reference, which editors with C# support make on their own.
-runner/tools/regexdiff/reference/bin/
-runner/tools/regexdiff/reference/obj/
+# .NET builds of .github/tools/regexdiff/reference, which editors with C# support make on their own.
+.github/tools/regexdiff/reference/bin/
+.github/tools/regexdiff/reference/obj/
 
 # The release binaries the image build takes (release.yml, the Dockerfile's prebuilt stage).
 runner/prebuilt/
 # What `go build` writes in a Go tool's directory: the command, named after its directory. #503
 # committed yamldiff's (4.9 MB) from a `go build ./...` there.
-runner/tools/exprdiff/exprdiff
-runner/tools/gitea-jobdiff/gitea-jobdiff
-runner/tools/hashfilesdiff/hashfilesdiff
-runner/tools/hpackdiff/hpackdiff
-runner/tools/regexdiff/regexdiff
-runner/tools/rsadiff/rsadiff
-runner/tools/yamldiff/yamldiff
+.github/tools/exprdiff/exprdiff
+.github/tools/gitea-jobdiff/gitea-jobdiff
+.github/tools/hashfilesdiff/hashfilesdiff
+.github/tools/hpackdiff/hpackdiff
+.github/tools/regexdiff/regexdiff
+.github/tools/rsadiff/rsadiff
+.github/tools/yamldiff/yamldiff
 runner/rust/target/
 runner/rust/zr-net/target/
 runner/rust/zr-net/fuzz/target/

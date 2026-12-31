@@ -14,7 +14,7 @@ several. `zig build` also compiles Zig's build system first, about 100 s on a ma
 
 ## Decision
 
-`runner/tools/test_shards.zig` starts the test binary once per core and hands the next test to
+`.github/tools/test_shards.zig` starts the test binary once per core and hands the next test to
 whichever copy is free, longest first. CI's hosted machines call the compiler directly through
 `zig-test.sh`, without `zig build`. We kept Zig's stock runner inside each copy rather than
 replace it, so fuzzing, Valgrind and the build system still work with the same tests.

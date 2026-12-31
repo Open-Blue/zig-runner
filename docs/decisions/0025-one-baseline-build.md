@@ -28,4 +28,4 @@ Measured and left out:
 
 - Hash large data with `sha256.zig`, not `std.crypto`.
 - Releases load at a random address (position-independent code), which costs 0 to 3%.
-- Measure a build change with `runner/tools/hotbench.sh` or `netbench.sh` before proposing it.
+- Measure a build change with `.github/tools/hotbench.sh` or `netbench.sh` before proposing it.
