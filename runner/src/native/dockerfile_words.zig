@@ -87,11 +87,27 @@ const Quotes = enum {
     kept,
 };
 
+/// What the expansions of one Dockerfile may still do, which its text alone does not bound:
+/// `ENV A=$A$A` doubles, and `*` in a pattern is tried at every place.
+pub const Work = struct {
+    left: u64 = 1 << 26,
+    /// Why a word was refused.
+    why: []const u8 = "",
+
+    pub fn spend(w: *Work, n: u64) error{BadWord}!void {
+        w.left = std.math.sub(u64, w.left, n) catch {
+            w.why = "the file's variables expand to too much";
+            return error.BadWord;
+        };
+    }
+};
+
 /// `word` with its variables expanded (`$NAME`, `${NAME}`, and with `-`, `+`, `?`, `:-`, `:+`,
 /// `:?`, `#`, `##`, `%`, `%%`, `/` and `//`), its escapes read, and its quotes removed. A form
-/// Docker does not have is `error.BadWord`, with `why`.
-pub fn expand(arena: Allocator, word: []const u8, vars: []const Var, quotes: Quotes, why: *[]const u8) Error![]const u8 {
-    var e: Expander = .{ .arena = arena, .text = word, .vars = vars, .quotes = quotes, .why = why };
+/// Docker does not have is `error.BadWord`, with `work.why`.
+pub fn expand(arena: Allocator, word: []const u8, vars: []const Var, quotes: Quotes, work: *Work) Error![]const u8 {
+    var e: Expander = .{ .arena = arena, .text = word, .vars = vars, .quotes = quotes, .work = work };
+    try work.spend(word.len);
     return e.until(null, .{});
 }
 
@@ -101,7 +117,7 @@ const Expander = struct {
     at: usize = 0,
     vars: []const Var,
     quotes: Quotes,
-    why: *[]const u8,
+    work: *Work,
     depth: u32 = 0,
 
     const max_depth = 64;
@@ -115,7 +131,7 @@ const Expander = struct {
     };
 
     fn bad(e: *Expander, comptime fmt: []const u8, args: anytype) Error {
-        e.why.* = try std.fmt.allocPrint(e.arena, fmt, args);
+        e.work.why = try std.fmt.allocPrint(e.arena, fmt, args);
         return error.BadWord;
     }
 
@@ -138,7 +154,7 @@ const Expander = struct {
         while (e.next()) |c| {
             if (c == stop) return out.items;
             if (c == '$') {
-                try out.appendSlice(e.arena, try e.dollar());
+                try e.expansion(&out);
             } else if (c == '\'' and e.quotes == .removed) {
                 try e.single(&out, esc);
             } else if (c == '"' and e.quotes == .removed) {
@@ -165,7 +181,7 @@ const Expander = struct {
         while (e.next()) |c| {
             if (c == '"') return;
             if (c == '$') {
-                try out.appendSlice(e.arena, try e.dollar());
+                try e.expansion(out);
                 continue;
             }
             if (c != '\\') {
@@ -180,6 +196,12 @@ const Expander = struct {
             } else try out.append(e.arena, c);
         }
         return e.bad("a double quote is never closed", .{});
+    }
+
+    fn expansion(e: *Expander, out: *std.ArrayList(u8)) Error!void {
+        const text = try e.dollar();
+        try e.work.spend(text.len + e.vars.len);
+        try out.appendSlice(e.arena, text);
     }
 
     /// What the `$` just read stands for.
@@ -256,7 +278,7 @@ const Expander = struct {
             std.mem.reverse(Glob, want);
             std.mem.reverse(u21, have);
         }
-        const n = match(want, have, longest, try e.places(want)) orelse return value;
+        const n = try e.match(want, have, longest, try e.places(want)) orelse return value;
         const left = have[n..];
         if (at_end) std.mem.reverse(u21, left);
         return e.utf8(left);
@@ -274,13 +296,16 @@ const Expander = struct {
         var done: usize = 0;
         var at: usize = 0;
         while (at <= have.len) {
-            const n = match(want, have[at..], true, room) orelse {
+            const n = try e.match(want, have[at..], true, room) orelse {
                 at += 1;
                 continue;
             };
             try out.appendSlice(e.arena, try e.utf8(have[done..at]));
             // Nothing matched right after a match is not another one.
-            if (n > 0 or at == 0 or at > done) try out.appendSlice(e.arena, with);
+            if (n > 0 or at == 0 or at > done) {
+                try e.work.spend(with.len);
+                try out.appendSlice(e.arena, with);
+            }
             done = at + n;
             if (!all) break;
             at = if (n > 0) done else at + 1;
@@ -316,7 +341,7 @@ const Expander = struct {
     /// How much of the start of `have` the pattern matches, the most or the least; null for none.
     /// `*` and `?` stop at a line's end, as Docker's do. `at` is `places`' room: the places in the
     /// pattern the text so far can be at.
-    fn match(want: []const Glob, have: []const u21, longest: bool, at: []bool) ?usize {
+    fn match(e: *Expander, want: []const Glob, have: []const u21, longest: bool, at: []bool) Error!?usize {
         @memset(at, false);
         at[0] = true;
         for (want, 0..) |w, i| if (w == .star and at[i]) {
@@ -325,6 +350,7 @@ const Expander = struct {
         var found: ?usize = null;
         var n: usize = 0;
         while (true) : (n += 1) {
+            try e.work.spend(at.len);
             if (at[want.len]) {
                 found = n;
                 if (!longest) return found;
@@ -351,6 +377,7 @@ const Expander = struct {
 
     fn runes(e: *Expander, text: []const u8) Error![]u21 {
         const view = std.unicode.Utf8View.init(text) catch return e.bad("a pattern over text that is not UTF-8", .{});
+        try e.work.spend(text.len * @sizeOf(u21));
         var out: std.ArrayList(u21) = .empty;
         var it = view.iterator();
         while (it.nextCodepoint()) |c| try out.append(e.arena, c);

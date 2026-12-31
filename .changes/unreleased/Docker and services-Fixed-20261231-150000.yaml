@@ -3,4 +3,4 @@ kind: Fixed
 body: 'Dockerfiles are read as Docker reads them: quotes, `${NAME%x}` and the other forms, spaces in values, and the spaces that start a continued line. What Docker refuses is refused.'
 time: 2026-12-31T15:00:00.00000-05:00
 custom:
-    PR: "0"
+    PR: "1057"
