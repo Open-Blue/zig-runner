@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: 'Problem matcher patterns may use groups and backreferences in the test of a conditional group, and repeats of an empty group count towards the pattern''s size limit.'
+time: 2026-12-31T10:10:01.000000-05:00
+custom:
+    PR: "1059"

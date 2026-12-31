@@ -887,6 +887,7 @@ pub const Stream = struct {
     /// it is dropped. `s` is not to be used after.
     pub fn release(s: *Stream) void {
         const c = s.conn;
+        const id = s.id;
         var cancel = false;
         {
             c.mu.lockUncancelable(c.io);
@@ -901,7 +902,7 @@ pub const Stream = struct {
             s.unref();
         }
         // A connection that is gone has no stream to reset.
-        if (cancel) c.rst(s.id, .cancel) catch |e| switch (e) {
+        if (cancel) c.rst(id, .cancel) catch |e| switch (e) {
             error.Gone => {},
         };
     }
@@ -1486,6 +1487,29 @@ test "h2: frames that break the protocol end the connection with a GOAWAY" {
         // The last frame written is a GOAWAY.
         try testing.expect(cap.out.items.len >= 17);
         try testing.expectEqual(@as(u8, @backingInt(Kind.goaway)), cap.out.items[cap.out.items.len - 17 + 3]);
+    }
+}
+
+test "h2: a stream released before it ends is reset by its own id" {
+    const Capture = struct {
+        out: std.ArrayList(u8) = .empty,
+        iface: Sink = .{ .writeFn = write },
+        fn write(sink: *Sink, parts: []const []const u8) error{Gone}!void {
+            const c: *@This() = @fieldParentPtr("iface", sink);
+            for (parts) |b| c.out.appendSlice(test_gpa, b) catch return error.Gone;
+        }
+    };
+    var cap: Capture = .{};
+    defer cap.out.deinit(test_gpa);
+    var c: Conn = .init(test_gpa, testing.io, .client, &cap.iface);
+    defer c.deinit();
+    for ([_]u31{ 1, 3 }) |id| {
+        const s = try call(&c, "/a.B/C", &.{});
+        cap.out.clearRetainingCapacity();
+        s.release();
+        const head = Head.parse(cap.out.items[0..9]);
+        try testing.expectEqual(Kind.rst_stream, head.kind);
+        try testing.expectEqual(id, head.stream);
     }
 }
 

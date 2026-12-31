@@ -75,6 +75,9 @@ const max_backtrack: usize = 50_000;
 /// Instructions a compiled program may hold; `{n,m}` is expanded, so this bounds it.
 const max_program: usize = 10_000;
 
+/// Nodes compiled, a repeat's copies included, whether or not they emit an instruction.
+const max_compiled_nodes: usize = 10 * max_program;
+
 /// How deeply groups may nest; bounds the parser's own recursion.
 const max_depth = 64;
 
@@ -658,25 +661,17 @@ const Parser = struct {
             cond.look = one;
         } else {
             p.i += 1; // '('
-            const close = std.mem.indexOfScalarPos(u8, p.src, p.i, ')') orelse return error.BadPattern;
-            const text = p.src[p.i..close];
-            var sub: Parser = .{ .arena = p.arena, .src = text, .unnamed = p.unnamed };
-            // Out of memory is not "not a lookahead": read as one, it refused a good pattern.
-            const as_look = sub.parseAlternation(f, depth + 1) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
+            const start = p.i;
+            const close = std.mem.indexOfScalarPos(u8, p.src, start, ')') orelse return error.BadPattern;
+            const text = p.src[start..close];
             if (text.len > 0 and std.ascii.isDigit(text[0])) {
-                const n = std.fmt.parseInt(u32, text, 10) catch return error.BadPattern;
-                cond.ref = .{ .number = n };
-            } else if (text.len > 0 and allWord(text)) {
-                cond.ref = .{ .name = text };
-                if (as_look != null and sub.i == text.len) cond.look = as_look;
+                cond.ref = .{ .number = std.fmt.parseInt(u32, text, 10) catch return error.BadPattern };
+                p.i = close + 1;
             } else {
-                if (as_look == null or sub.i != text.len) return error.BadPattern;
-                cond.look = as_look;
+                // A name is also a lookahead, should no group have it (`resolve`).
+                if (text.len > 0 and allWord(text)) cond.ref = .{ .name = text };
+                cond.look = try p.groupBody(f, depth + 1);
             }
-            p.i = close + 1;
         }
         try p.conds.append(p.arena, cond);
         const alts = try p.parseAlternation(f, depth + 1);
@@ -1013,6 +1008,7 @@ const Compiler = struct {
     /// Where loop slots start: after the capture slots.
     loop_slot_base: usize,
     loops: usize = 0,
+    nodes: usize = 0,
     /// Where groups' pending slots start (one per group number); set once loops are counted.
     pending_base: usize = 0,
 
@@ -1066,6 +1062,8 @@ const Compiler = struct {
     }
 
     fn compileNode(c: *Compiler, n: Node, back: bool) Error!void {
+        c.nodes += 1;
+        if (c.nodes > max_compiled_nodes) return error.Unsupported;
         switch (n) {
             .char => |ch| try c.emit(.{ .char = .{ .c = ch.c, .fold = ch.fold, .back = back } }),
             .any => |a| try c.emit(.{ .any = .{ .dotall = a.dotall, .back = back } }),
@@ -1122,7 +1120,7 @@ const Compiler = struct {
     }
 
     /// `{n,m}` is expanded: n copies, then (m-n) optional ones, or a star for an open end. The
-    /// program bound in `max_program` keeps `a{1,10000}` from compiling.
+    /// bounds `max_program` and `max_compiled_nodes` keep `a{1,10000}` from compiling.
     fn compileRepeat(c: *Compiler, n: Node, min: u32, max: u32, greedy: bool, back: bool) Error!void {
         for (0..min) |_| try c.compileNode(n, back);
         if (max == std.math.maxInt(u32)) return c.compileStar(n, greedy, back);
@@ -1790,6 +1788,43 @@ test "a pathological pattern gives up instead of hanging" {
     // The classic: every split of a long run of 'a' is tried before 'b' fails.
     const re = try Regex.compile(ar, "^(a+)+b$");
     try testing.expectError(error.TooComplex, re.find(ar, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0));
+}
+
+test "a conditional's test may hold groups and backreferences" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "^(?<n>a)(?(\\k<n>)ab|c)$", "aab", "aab" },
+        .{ "^(?<n>a)(?(\\k<n>)ab|c)$", "ac", "ac" },
+        .{ "^(a)(?(\\1)ab|c)$", "aab", "aab" },
+        .{ "^(a)(?(\\1)ab|c)$", "ac", "ac" },
+        .{ "^(?(a(b))ab|c)$", "ab", "ab" },
+        .{ "^(?([)])\\)|c)$", ")", ")" },
+        .{ "^(?()a|b)$", "a", "a" },
+        .{ "^(?(?=(a))a|b)$", "b", "b" },
+    }) |c| {
+        const got = try whole(ar, c[0], c[1]);
+        try testing.expectEqualDeep(c[2], got);
+    }
+    // A group in the test is numbered with the others.
+    try expectGroups(ar, "(?(a(b))a)(b)", "ab", &.{ "b", "b" });
+    try testing.expectError(error.BadPattern, Regex.compile(ar, "(?(\\k<n>)b|c)"));
+    try testing.expectError(error.BadPattern, Regex.compile(ar, "(?(a"));
+}
+
+test "repeats of an empty group are bounded as other repeats are" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    for ([_][]const u8{
+        "(?:){200000}",
+        "(?:(?:){2000}){2000}",
+        "(?:(?i)){200000}",
+        "(?<=(?:){200000})",
+        "(?>(?:){200000})",
+    }) |p| try testing.expectError(error.Unsupported, Regex.compile(ar, p));
+    try testing.expectEqualStrings("ab", (try whole(ar, "a(?:){100}b", "ab")).?);
 }
 
 test "class subtraction nested past max_depth is refused, not a stack overflow (#98)" {
