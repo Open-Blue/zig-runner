@@ -31,6 +31,9 @@ const index_days = 30;
 /// The component of a key that is the layer below it. When it is the only one that differs, the
 /// cause is in an earlier step (`firstChange`).
 pub const parent_name = "parent";
+/// The workflow run and the day a script's result may be replayed in (`Backend.keyOfRun`).
+pub const run_name = "run";
+pub const day_name = "day";
 
 /// `Component`s in the order they were added, bounded. Past the bound, what is added is folded
 /// into the one `more` component, so a change in it still shows.
@@ -177,11 +180,18 @@ fn subject(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "the {s}", .{name});
 }
 
+/// Whether component `name` has another value in `b` than in `a`, or only one of them has it.
+pub fn differs(a: []const Component, b: []const Component, name: []const u8) bool {
+    const in_a = valueOf(a, name) orelse return valueOf(b, name) != null;
+    return !std.mem.eql(u8, in_a, valueOf(b, name) orelse return true);
+}
+
 /// The log line for a miss. One line, digests and plain non-secret values only.
 pub fn describe(arena: Allocator, ch: Change) Allocator.Error![]const u8 {
     const what = try subject(arena, ch.name);
     if (std.mem.eql(u8, ch.name, parent_name)) return "Not replayed: an earlier step in this job " ++
         "was not replayed, so the layer under this one is new";
+    if (std.mem.eql(u8, ch.name, day_name)) return "Not replayed: the stored result is of another day";
     if (ch.old == null) return std.fmt.allocPrint(arena, "Not replayed: {s} is new ({s})", .{
         what, short(ch.new.?),
     });

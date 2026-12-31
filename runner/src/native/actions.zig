@@ -765,6 +765,42 @@ test "uses: actions natively: a Dockerfile action built in layers, an image acti
     try std.testing.expectEqual(@as(usize, 2), n);
 }
 
+test "a Dockerfile's RUN is made again on another day, with what follows it; the COPY before it is not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testActions(arena, &tmp);
+    try testRepo(arena, &tmp, "dock", &.{
+        .{ "action.yml", "runs:\n  using: docker\n  image: Dockerfile\n" },
+        .{
+            "Dockerfile",
+            \\FROM zr-test/base:1
+            \\COPY a /a
+            \\RUN date +%s%N > /made
+            \\COPY a /b
+            \\ENTRYPOINT ["cat", "/made"]
+        },
+        .{ "a", "a\n" },
+    });
+    var job = testJob(&.{usesStep("dock", "o", "dock", "v1", &.{})});
+    job.github.server_url = "file:///srv/git";
+    const io = std.testing.io;
+    for ([_]u64{ 100, 100, 101 }, [_]usize{ 3, 3, 5 }) |day, layers| {
+        cfg.today = day;
+        const got = try Backend.runNativeJob(arena, cfg, job, .root);
+        errdefer std.debug.print("day {d}:\n{s}\n", .{ day, got.text });
+        try std.testing.expect(got.res.succeeded);
+        var dir = try std.Io.Dir.cwd().openDir(io, try std.fmt.allocPrint(arena, "{s}/layers", .{cfg.store}), .{ .iterate = true });
+        defer dir.close(io);
+        var n: usize = 0;
+        var it = dir.iterate();
+        while (try it.next(io)) |e| n += @intFromBool(!std.mem.startsWith(u8, e.name, ".new-"));
+        try std.testing.expectEqual(layers, n);
+    }
+}
+
 test "an action whose step never runs is fetched for Set up job, not judged: the job stays native" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
