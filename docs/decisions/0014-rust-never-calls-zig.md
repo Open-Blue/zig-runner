@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-11-13
-governs: [Network, Sandbox]
 issues: [536, 541]
 ---
 

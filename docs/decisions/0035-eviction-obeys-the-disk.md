@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-20
-governs: [LayerStore, CacheVolumes, Images]
 issues: [850]
 ---
 

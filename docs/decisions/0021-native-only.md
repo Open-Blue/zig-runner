@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-12
-governs: [NativeBackend]
 issues: [727, 729]
 ---
 

@@ -27,7 +27,7 @@ fi
 	result true
 }
 while IFS= read -r -d '' path; do
-	if [[ $path == docs/*.md || $path == docs/ontology/* || $path == .changes/* || $path == *.md && $path != */* ]]; then continue; fi
+	if [[ $path == docs/*.md || $path == .changes/* || $path == *.md && $path != */* ]]; then continue; fi
 	if ! .github/scripts/ci/comment-only.py "$base" "$head" "$path"; then
 		echo "changes: $path is code" >&2
 		result true

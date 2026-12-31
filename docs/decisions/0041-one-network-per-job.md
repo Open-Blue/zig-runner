@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-28
-governs: [DockerApi, JobNetwork]
 issues: [994]
 ---
 

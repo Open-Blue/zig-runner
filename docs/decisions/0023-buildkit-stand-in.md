@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-14
-governs: [DockerApi]
 issues: [448, 774]
 ---
 

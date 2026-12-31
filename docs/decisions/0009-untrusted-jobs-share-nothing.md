@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-11-01
-governs: [TrustRules, LayerStore, CacheVolumes]
 issues: [262, 272]
 ---
 

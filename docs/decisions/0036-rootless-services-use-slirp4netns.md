@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-21
-governs: [JobNetwork, Services]
 issues: [353, 878]
 ---
 

@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-14
-governs: [Cluster, Pool]
 issues: [788]
 ---
 

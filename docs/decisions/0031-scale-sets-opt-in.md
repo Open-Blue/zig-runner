@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-19
-governs: [GitHub, Admission]
 issues: [231, 941]
 ---
 

@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-06
-governs: [LayerStore]
 issues: [424, 660]
 ---
 

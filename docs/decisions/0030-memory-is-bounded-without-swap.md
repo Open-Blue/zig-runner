@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-19
-governs: [Sandbox, Admission]
 issues: [367, 841, 854, 902]
 ---
 

@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-17
-governs: [Configuration]
 issues: [798]
 ---
 

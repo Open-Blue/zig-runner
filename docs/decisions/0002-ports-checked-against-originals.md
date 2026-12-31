@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-10-26
-governs: [Expressions, Logs]
 issues: [46, 50, 53, 56]
 ---
 

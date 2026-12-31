@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-11-20
-governs: [Images]
 issues: [551]
 ---
 

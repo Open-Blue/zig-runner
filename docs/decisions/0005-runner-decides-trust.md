@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-10-30
-governs: [TrustRules, CacheVolumes]
 issues: [105]
 ---
 

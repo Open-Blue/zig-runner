@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-28
-governs: [NativeBackend, Services, Sandbox, JobNetwork, CacheVolumes]
 issues: [364, 420, 423, 1017]
 ---
 
