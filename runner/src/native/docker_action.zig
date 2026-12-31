@@ -734,6 +734,7 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
         .materials = if (digests) o.materials else null,
         .materials_arena = arena,
     };
+    planning.context_iface.today = b.today;
     const p = switch (try dockerfile.planTarget(arena, ins, planning.bases(), o.build_args, planning.ctx(), o.target)) {
         .ok => |p| p,
         .refused => |r| {

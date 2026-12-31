@@ -22,6 +22,8 @@ skipped with a warning in the build's output, and the build goes on.
 
 ## What follows
 
+- A `RUN`'s key holds the day (UTC), so its layer, and each one after it, is made again on another
+  day. What it installed would otherwise stay as old as the store. Docker sets no such limit.
 - This is the one exception to "carried out or refused". A cache only saves time, so skipping it
   cannot change the result.
 - The runner tells buildx that it supports `gha` and `s3`. Otherwise buildx drops them without a

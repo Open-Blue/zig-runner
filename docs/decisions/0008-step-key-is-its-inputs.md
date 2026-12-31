@@ -17,6 +17,11 @@ A step's key is a hash of its parent's key, its script and its stable environmen
 its working directory and the files written for it. The first key also covers the store's format,
 the image, the repository and its trust scope.
 
+A script's key also holds the workflow run's id and the day (UTC). What a script gets from the
+network is in no key, so a nightly audit of an unchanged commit used to replay its old answer, with
+no limit. Now a script replays only when a run's jobs are run again on the same day. A checkout is
+not a script: what it fetches is named by its commit, and it replays in any run.
+
 A step's layer also has a random id of the run that made it, and that id goes into the keys of the
 steps after it. A step that prints the time leaves another tree each time it runs, so what was built
 on one of its runs is never replayed on another.

@@ -47,7 +47,8 @@ Docker, `COPY --from` takes no variable: name a stage with `FROM` and copy from 
   `docker run -p 8080:80`.
 - **Files.** `-v "$PWD:/src"` mounts the step's own files, both ways. One mount inside another, such
   as `/app` and `/app/node_modules`, is refused.
-- **Build cache.** Layers stay on the machine between jobs, so `type=gha` works and sends nothing to
+- **Build cache.** Layers stay on the machine between jobs. A `RUN` and what follows it are built
+  again on a new day (UTC), so that packages it installs do not stay old. The cache is on disk, so `type=gha` works and sends nothing to
   GitHub. Other cache types are skipped with a warning.
 - **Pushing to `localhost`.** The runner sends the push, not your job. When the runner runs as root,
   it cannot reach a registry in the job's `services:`.

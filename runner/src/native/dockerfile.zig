@@ -659,6 +659,8 @@ pub const Context = struct {
     fetchFn: ?*const fn (self: *Context, arena: Allocator, url: []const u8) anyerror!Fetched = null,
     /// What the file's variables may expand to (`words.Work`). A test lowers it.
     work: words.Work = .{},
+    /// The day a RUN's layer is of (`Backend.today`), as what it installed gets old.
+    today: u64 = 0,
 };
 
 pub const Fetched = struct { file: []const u8, digest: [64]u8 };
@@ -1111,7 +1113,9 @@ const Planner = struct {
                         argv[argv.len - 1],
                     });
                     // A RUN's result depends on the build arguments it sees, as BuildKit keys it.
-                    reads = try arena.dupe(u8, &listDigest(run_env.items));
+                    // What it fetches is in no key, so its layer is used for a day only.
+                    const day = try std.fmt.allocPrint(arena, "{d}", .{p.context.today});
+                    reads = try arena.dupe(u8, &listDigest(&.{ &listDigest(run_env.items), day }));
                 },
                 .copy, .add => {
                     const c = try p.copy(&st, x, scope, froms, s);

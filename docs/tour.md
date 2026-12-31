@@ -136,6 +136,10 @@ a layer under that key, nothing runs. The runner takes the stored layer and log 
 called a **replay**. A new commit changes the checkout's layer, and so the key of every step after
 it.
 
+A script's key also holds the workflow run and the day. A script can ask the network, and an audit
+or an install from last week must not answer for today. So steps replay when you press "Re-run
+jobs" on the same day (UTC), and a new run always runs them.
+
 Some steps never replay: one that failed, one that uses a secret, or one that reads something
 different in every run, such as `GITHUB_RUN_ID`. Nor does any step after one of those, except after
 a JavaScript action such as `actions/setup-go` that left the same files as last time and could

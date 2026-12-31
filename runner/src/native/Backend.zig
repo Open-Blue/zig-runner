@@ -262,6 +262,10 @@ first_miss: ?[]const u8 = null,
 vouched: bool = false,
 scope: []const u8 = "untrusted",
 repository: []const u8 = "",
+/// The workflow run the job is of: only its own jobs, run again too, replay its steps (`keyOfRun`).
+run_id: []const u8 = "",
+/// The day (UTC, since 1970) the job began on: what a command made on another is made again.
+today: u64 = 0,
 /// The store's layers the job uses, held shared until it ends (`Store.Layer`).
 held: std.ArrayList(std.Io.File) = .empty,
 /// The locks (also in `held`) of the stored layers the job's stack has used, oldest first, kept
@@ -478,6 +482,8 @@ pub const Config = struct {
     store_max_bytes: u64 = Store.default_max_bytes,
     /// What the store keeps beside the layers (`evict.zig`).
     store_limits: evict.Limits = .{},
+    /// Tests: `Backend.today`, in place of the clock's.
+    today: ?u64 = null,
     /// Tests: the stack of layers is flattened past this many (`flatten`).
     flatten_at: usize = default_flatten_at,
     /// `RUNNER_NATIVE_IDMAPPED_UPPER`: on a root runner a step's upper is written through an
@@ -1343,6 +1349,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .image_tag_ttl_s = cfg.image_tag_ttl_s,
         .add_allow_private = cfg.add_allow_private,
         .add_via_proxy = cfg.add_via_proxy,
+        .today = cfg.today orelse dayOf(std.Io.Timestamp.now(io, .real)),
         .fetch_backoff_ms = cfg.fetch_backoff_ms,
         .fetch_attempt_limit_ms = cfg.fetch_attempt_limit_ms,
         .fetch_quiet_limit_ms = cfg.fetch_quiet_limit_ms,
@@ -2272,6 +2279,7 @@ pub fn base(
             "contents no key holds");
     }
     b.repository = ev.job.github.repository;
+    b.run_id = ev.job.github.run_id;
     b.scope = try set_up.packageCacheScope(arena, ev, b.repository, b.vouched);
     // The Docker API builds images and starts containers from what the job sends: like the host
     // paths and named volumes, not for a job whose scope is `untrusted` unless the operator says
@@ -2675,7 +2683,7 @@ pub fn execScript(
         const key = if (always_run or files.items.len > 0)
             null
         else
-            try b.keyFor(.step, script, &.{}, b.uid, b.gid);
+            try b.keyOfRun(try b.keyFor(.step, script, &.{}, b.uid, b.gid));
         const label = try std.fmt.allocPrint(arena, "step {d}", .{num});
         const claim = b.claimKey(key, label) catch |e| switch (e) {
             error.Stopped => {
@@ -5066,6 +5074,24 @@ fn keyFor(
     return key;
 }
 
+/// `key`, a script's, for this workflow run and this day alone. A script can ask the network or the
+/// clock, which no key sees: an audit or an install must not answer for a later run.
+fn keyOfRun(b: *Backend, key: ?Store.Key) !?Store.Key {
+    const pending = b.pending orelse return null;
+    var h: Store.KeyHasher = .init(.step);
+    h.core(key orelse return null, b.run_id, &[_]job_mod.EnvVar{});
+    h.int(b.today);
+    b.pending = .{ .key = h.final(), .comps = try std.mem.concat(b.arena, key_diff.Component, &.{ pending.comps, &.{
+        .{ .name = key_diff.run_name, .value = try std.fmt.allocPrint(b.arena, "run {s}", .{b.run_id}) },
+        .{ .name = key_diff.day_name, .value = try std.fmt.allocPrint(b.arena, "{d}", .{b.today}) },
+    } }) };
+    return b.pending.?.key;
+}
+
+fn dayOf(t: std.Io.Timestamp) u64 {
+    return std.math.lossyCast(u64, t.toSeconds()) / std.time.s_per_day;
+}
+
 /// One stable variable as components: a digest of its value (a tree check's value, a line for
 /// each tree: the tree's path is the name, as it is what a reader knows it by).
 fn envComponent(cb: *key_diff.Builder, name: []const u8, value: []const u8) !void {
@@ -5115,6 +5141,8 @@ fn explainMiss(b: *Backend, c: Pending, label: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, was.key, &Store.hex(c.key)))
         return "Not replayed: its key is the same as last time, but the stored layer is gone " ++
             "(evicted, or made by a run that did not finish)";
+    // A new run runs every script: nothing to explain.
+    if (key_diff.differs(was.comps, c.comps, key_diff.run_name)) return null;
     const ch = key_diff.firstChange(was.comps, c.comps) orelse return null;
     if (std.mem.eql(u8, ch.name, key_diff.parent_name)) {
         const cause = b.first_miss orelse return key_diff.describe(arena, ch) catch null;
@@ -6901,6 +6929,7 @@ pub fn testConfigAt(arena: Allocator, root: []const u8, exe: []const u8) !Config
         .vouched = true,
         .rootless = true,
         .check_store_parents = false,
+        .today = 20_000,
         // Rootless tests have no cgroup to run in, and most machines none to delegate.
         .cgroup = .{ .parent = "none" },
         .binds = &.{
@@ -6910,6 +6939,41 @@ pub fn testConfigAt(arena: Allocator, root: []const u8, exe: []const u8) !Config
             .{ .host = "/etc/ssl", .at = "/etc/ssl" },
         },
     };
+}
+
+test "a script's result is replayed in the same workflow run on the same day, and in no other" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    var job = testJob(&.{ testStep("date +asked-at-%s%N"), testStep("date +again-at-%s%N") });
+    const cases = [_]struct { run: []const u8, day: u64, replays: bool, says: []const u8 = "" }{
+        .{ .run = "7", .day = 100, .replays = false },
+        .{ .run = "7", .day = 100, .replays = true },
+        .{ .run = "8", .day = 100, .replays = false },
+        .{ .run = "8", .day = 101, .replays = false, .says = "the stored result is of another day" },
+        .{ .run = "8", .day = 101, .replays = true },
+    };
+    for (cases, 0..) |c, i| {
+        job.github.run_id = c.run;
+        cfg.today = c.day;
+        var w: std.Io.Writer.Allocating = .init(arena);
+        var log: sink.LogSink = .{ .stdout = .{ .writer = &w.writer } };
+        const res = try job_steps.run(arena, std.testing.io, .{
+            .native = cfg,
+            .step_user = .root,
+            .step_cache = true,
+            .gpa = std.testing.allocator,
+        }, job, &log);
+        errdefer std.debug.print("case {d}:\n{s}\n", .{ i, w.written() });
+        try std.testing.expect(res.succeeded);
+        const reused = std.mem.count(u8, w.written(), "Reused from the native step store");
+        try std.testing.expectEqual(@as(usize, if (c.replays) 2 else 0), reused);
+        try std.testing.expectEqual(c.says.len > 0, std.mem.indexOf(u8, w.written(), "Not replayed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, w.written(), c.says) != null);
+    }
 }
 
 test "native: a job with no network of its own takes no slot, starts no network helper and still runs" {

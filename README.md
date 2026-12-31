@@ -7,8 +7,8 @@ on a Linux machine of yours, and it runs your workflows' jobs there.
 
 - **No Docker needed.** Each step runs in a sandbox that the runner makes itself. Services and job
   containers work too, and so does `docker build` once you turn it on.
-- **Reruns are fast.** The runner keeps what each step changed. A step whose inputs are the same is
-  replayed instead of run.
+- **Reruns are fast.** The runner keeps what each step changed. Press "Re-run jobs" on the same day,
+  and a step whose inputs are the same is replayed instead of run. A new run always runs it.
 - **It protects the machine.** It takes a job only when there is memory for it, and refuses jobs
   from branches and events you did not name.
 
