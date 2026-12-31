@@ -1,8 +1,6 @@
 name: test
 
 on:
-  push:
-    branches: [main]
   pull_request:
   merge_group:
 
@@ -21,6 +19,7 @@ jobs:
       contents: read # to check out the code and fetch the base
     outputs:
       code: ${{ steps.changes.outputs.code }}
+      native: ${{ steps.changes.outputs.native }}
       x86_64: ${{ contains(vars.PREPROD_POOL, 'x86_64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","pre-prod","x86_64"]' || '"ubuntu-26.04"' }}
       arm64: ${{ contains(vars.PREPROD_POOL, 'arm64') && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","pre-prod","arm64"]' || '"ubuntu-26.04-arm"' }}
     steps:
@@ -83,7 +82,7 @@ jobs:
     name: Tests (x86_64)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ${{ fromJSON(github.event_name == 'push' && vars.PROD_RUNNER || needs.changes.outputs.x86_64 || '"ubuntu-26.04"') }}
+    runs-on: ${{ fromJSON(needs.changes.outputs.x86_64 || '"ubuntu-26.04"') }}
     timeout-minutes: 30
     env: &test-env
       ZIG_TEST_STORE_STRESS_SECONDS: "10"
@@ -179,7 +178,9 @@ jobs:
   native-root:
     name: Root tests (${{ matrix.arch }}, ${{ matrix.part }}/4)
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'merge_group' && needs.changes.outputs.code != 'false' }}
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.code != 'false'
+      && (github.event_name == 'merge_group' || needs.changes.outputs.native != 'false') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 30
     env:
@@ -189,7 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, arm64]
+        arch: ${{ fromJSON(github.event_name == 'pull_request' && '["x86_64"]' || '["x86_64", "arm64"]') }}
         part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -234,8 +235,8 @@ jobs:
     name: Native tests as root (x86_64, 1/2)
     needs: [changes, native-root]
     if: &native-root-gate-if >-
-      ${{ always() && github.event_name == 'merge_group'
-      && needs.changes.outputs.code != 'false' && needs.native-root.result != 'success' }}
+      ${{ always() && needs.changes.outputs.code != 'false' && (needs.native-root.result == 'failure'
+      || github.event_name == 'merge_group' && needs.native-root.result != 'success') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
@@ -277,7 +278,7 @@ jobs:
   arm64-test:
     name: Tests (arm64)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name != 'push' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ fromJSON(needs.changes.outputs.arm64 || '"ubuntu-26.04-arm"') }}
     timeout-minutes: 30
     env: &arm64-test-env

@@ -16,7 +16,8 @@ twice, on the pull request and again in the queue.
 ## Decision
 
 `main` takes changes only through the merge queue, which tests each on top of `main`. The heavy
-jobs (Root tests, End to end, Live gitea and forgejo) run only there. No human approval is required;
+jobs (Root tests, End to end, Live gitea and forgejo) run only there, but a pull request that
+changes `runner/src/native/` runs the x86_64 root tests too. No human approval is required;
 an agent that did not write the change reviews it before it is queued. We rejected running every
 job on the pull request too: it asked for every scarce machine twice.
 
