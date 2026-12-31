@@ -498,7 +498,6 @@ pub const Config = struct {
         InvalidNativeMemoryStall,
         InvalidNativeSubidBase,
         InvalidNativeCgroup,
-        DaggerRemoved,
         InvalidBool,
         InvalidZigSeed,
         UnknownFlag,
@@ -524,11 +523,6 @@ pub const Config = struct {
                 "not set, so this runner would fail every job. Set it to the refs prod may run " ++
                 "(RUNNER_TRUSTED_REFS=refs/heads/main,refs/tags/v*), or to * to trust every ref " ++
                 "(docs/running.md, \"Choose what it trusts\").",
-            error.DaggerRemoved => "The Dagger backend is gone: zig-runner runs every job's steps " ++
-                "natively, with no engine. Remove RUNNER_BACKEND, RUNNER_ENGINE and " ++
-                "RUNNER_DAGGER_NESTING (or --backend, --engine, --dagger-nesting) from this " ++
-                "runner's settings, and give it what the native backend needs " ++
-                "(docs/running.md, \"Check the machine\"). Jobs native cannot run fail in Set up job, saying why.",
             error.InvalidNativeRootfs => "RUNNER_NATIVE_ROOTFS is a directory's absolute path: " ++
                 "overlay takes it as a layer from the job's directory.",
             error.InvalidNativePortAddresses => "RUNNER_NATIVE_PORT_ADDRESSES is a list of IPv4 " ++
@@ -782,24 +776,14 @@ pub const Config = struct {
         if (environ.get("RUNNER_GROUP_ID")) |v| c.runner_group_id = try num(u64, v);
         if (environ.get("RUNNER_NAME_PREFIX")) |v| c.name_prefix = v;
         if (environ.get("RUNNER_SCALE_SET")) |v| c.scale_set = v;
-        if (environ.get("DATABASE_URL") != null) databaseIgnored("DATABASE_URL");
-        if (environ.get("DAGGER_CMD")) |v| daggerIgnored("DAGGER_CMD", v);
         if (environ.get("RUNNER_IMAGE")) |v| c.image = v;
-        if (environ.get("LOG_FLUSH_LINES") != null) databaseIgnored("LOG_FLUSH_LINES");
-        if (environ.get("LOG_FLUSH_MS") != null) databaseIgnored("LOG_FLUSH_MS");
         if (environ.get("RUNNER_JS_RUNTIME")) |v| c.js_runtime = try jsRuntime(v);
-        if (environ.get("RUNNER_ENGINE")) |v| try daggerSetting("RUNNER_ENGINE", v, "none");
-        if (environ.get("RUNNER_ENGINE_CONTAINER")) |v| daggerIgnored("RUNNER_ENGINE_CONTAINER", v);
-        if (environ.get("RUNNER_ENGINE_HOST")) |v| daggerIgnored("RUNNER_ENGINE_HOST", v);
-        if (environ.get("RUNNER_ENGINE_SILENCE_TIMEOUT")) |v|
-            daggerIgnored("RUNNER_ENGINE_SILENCE_TIMEOUT", v);
         if (environ.get("RUNNER_HEALTH_INTERVAL")) |v| c.health_interval_secs = try secs(v);
         if (environ.get("RUNNER_HEALTH_IDLE_INTERVAL")) |v| c.health_idle_interval_secs = try secs(v);
         if (environ.get("RUNNER_METRICS_LISTEN")) |v| c.metrics_listen = try metricsListen(v);
         if (environ.get("DOCKER_HOST")) |v| if (std.mem.startsWith(u8, v, "unix://")) {
             c.docker_socket = v["unix://".len..];
         };
-        if (environ.get("RUNNER_DAGGER_NESTING")) |v| try daggerNesting("RUNNER_DAGGER_NESTING", v);
         if (environ.get("RUNNER_PACKAGE_CACHES")) |v| c.package_caches = try boolean(v);
         if (environ.get("RUNNER_TOOL_TREES")) |v| c.tool_trees = try boolean(v);
         if (environ.get("RUNNER_PROVISIONED_IMAGE")) |v| c.provisioned_image = try boolean(v);
@@ -811,7 +795,6 @@ pub const Config = struct {
             .completed = environ.get(hooks.Which.completed.setting()) orelse "",
         };
         if (environ.get("RUNNER_STEP_USER")) |v| c.step_user = try stepUser(v);
-        if (environ.get("RUNNER_BACKEND")) |v| try daggerSetting("RUNNER_BACKEND", v, "native");
         if (environ.get("RUNNER_NATIVE_ROOTFS")) |v| c.native_rootfs = v;
         if (environ.get("RUNNER_NATIVE_STORE")) |v| c.native_store = v;
         if (environ.get("RUNNER_NATIVE_ROOTLESS")) |v| c.native_rootless = try boolean(v);
@@ -851,7 +834,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_HASHFILES_TIMEOUT_S")) |v|
             c.native_hashfiles_timeout_s = try num(u32, v);
 
-        if (environ.get("RUNNER_OUTPUT_KEYS")) |v| daggerIgnored("RUNNER_OUTPUT_KEYS", v);
         if (environ.get("RUNNER_ENFORCE_VOLATILE")) |v| c.enforce_volatile = try boolean(v);
         if (environ.get("RUNNER_LOG_SPOOL_DIR")) |v| c.log_spool_dir = v;
         if (environ.get("RUNNER_UV_ENV_IN_CACHE")) |v| c.uv_env_in_cache = try boolean(v);
@@ -864,8 +846,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_ZIG_SEED")) |v| c.zig_seed = try zigSeed(v);
         if (environ.get("RUNNER_ZIG_SEED_VERSIONS")) |v| c.zig_seed_versions = v;
         if (environ.get("RUNNER_PREWARM")) |v| try c.setPrewarm(v);
-        if (environ.get("RUNNER_OUTPUT_KEYS_MAX_MS")) |v| daggerIgnored("RUNNER_OUTPUT_KEYS_MAX_MS", v);
-        if (environ.get("RUNNER_OUTPUT_KEYS_DAYS")) |v| daggerIgnored("RUNNER_OUTPUT_KEYS_DAYS", v);
         if (environ.get("RUNNER_ONCE")) |v| c.once = try boolean(v);
         if (environ.get("RUNNER_COUNT")) |v| c.runners = try count(v);
         if (environ.get("RUNNER_ADMISSION")) |v| c.admission = try boolean(v);
@@ -878,8 +858,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_MEM_MARGIN_PERCENT")) |v| l.margin_percent = try percent(v);
         if (environ.get("RUNNER_MAX_MEM_PRESSURE")) |v| l.max_pressure = try percent(v);
         if (environ.get("RUNNER_MAX_SWAP_GROWTH_MB")) |v| l.max_swap_growth_mb = try num(u32, v);
-        if (environ.get("RUNNER_MIN_ENGINE_HEADROOM_MB")) |v|
-            daggerIgnored("RUNNER_MIN_ENGINE_HEADROOM_MB", v);
         const pr = &l.priority;
         if (environ.get("RUNNER_PRIORITY_POLICY")) |v| c.priority_policy = v;
         if (environ.get("RUNNER_PRIORITY_DEFAULT")) |v| pr.default = try level(v);
@@ -888,7 +866,6 @@ pub const Config = struct {
         if (environ.get("RUNNER_PRIORITY_FREEZE")) |v| pr.freeze = try boolean(v);
         if (environ.get("RUNNER_PRIORITY_FREEZE_PRESSURE")) |v| pr.freeze_pressure = try percent(v) * 100;
         if (environ.get("RUNNER_PRIORITY_FREEZE_MAX_SECS")) |v| pr.freeze_max_ms = try secs(v) *| std.time.ms_per_s;
-        if (environ.get("RUNNER_ENGINE_CGROUP")) |v| daggerIgnored("RUNNER_ENGINE_CGROUP", v);
         if (environ.get("RUNNER_STOP_GRACE_SECS")) |v| c.stop_grace_secs = try secs(v);
         if (environ.get("RUNNER_IDLE_EXIT")) |v| c.idle_exit_secs = try duration(v);
         if (environ.get("RUNNER_TRUSTED_REFS")) |v| c.trusted_refs = v;
@@ -947,20 +924,11 @@ pub const Config = struct {
         else if (eq(key, "group-id")) c.runner_group_id = try num(u64, val) //
         else if (eq(key, "name-prefix")) c.name_prefix = val //
         else if (eq(key, "scale-set")) c.scale_set = val //
-        else if (eq(key, "database-url")) databaseIgnored("--database-url") //
-        else if (eq(key, "dagger-cmd")) daggerIgnored("--dagger-cmd", val) //
         else if (eq(key, "image")) c.image = val //
-        else if (eq(key, "log-flush-lines")) databaseIgnored("--log-flush-lines") //
-        else if (eq(key, "log-flush-ms")) databaseIgnored("--log-flush-ms") //
         else if (eq(key, "js-runtime")) c.js_runtime = try jsRuntime(val) //
-        else if (eq(key, "engine")) try daggerSetting("--engine", val, "none") //
-        else if (eq(key, "engine-container")) daggerIgnored("--engine-container", val) //
-        else if (eq(key, "engine-host")) daggerIgnored("--engine-host", val) //
-        else if (eq(key, "engine-silence-timeout")) daggerIgnored("--engine-silence-timeout", val) //
         else if (eq(key, "health-interval")) c.health_interval_secs = try secs(val) //
         else if (eq(key, "health-idle-interval")) c.health_idle_interval_secs = try secs(val) //
         else if (eq(key, "metrics-listen")) c.metrics_listen = try metricsListen(val) //
-        else if (eq(key, "dagger-nesting")) try daggerNesting("--dagger-nesting", val) //
         else if (eq(key, "package-caches")) c.package_caches = try boolean(val) //
         else if (eq(key, "tool-trees")) c.tool_trees = try boolean(val) //
         else if (eq(key, "provisioned-image")) c.provisioned_image = try boolean(val) //
@@ -968,7 +936,6 @@ pub const Config = struct {
         else if (eq(key, "image-tag-max-stale")) c.image_tag_max_stale_secs = try secs(val) //
         else if (eq(key, "step-cache")) c.step_cache = try boolean(val) //
         else if (eq(key, "step-user")) c.step_user = try stepUser(val) //
-        else if (eq(key, "backend")) try daggerSetting("--backend", val, "native") //
         else if (eq(key, "native-rootfs")) c.native_rootfs = val //
         else if (eq(key, "native-store")) c.native_store = val //
         else if (eq(key, "native-rootless")) c.native_rootless = try boolean(val) //
@@ -1011,11 +978,8 @@ pub const Config = struct {
         else if (eq(key, "zig-seed")) c.zig_seed = try zigSeed(val) //
         else if (eq(key, "zig-seed-versions")) c.zig_seed_versions = val //
         else if (eq(key, "prewarm")) try c.setPrewarm(val) //
-        else if (eq(key, "output-keys-max-ms")) daggerIgnored("--output-keys-max-ms", val) //
         else if (eq(key, "log-spool-dir")) c.log_spool_dir = val //
         else if (eq(key, "enforce-volatile")) c.enforce_volatile = try boolean(val) //
-        else if (eq(key, "output-keys")) daggerIgnored("--output-keys", val) //
-        else if (eq(key, "output-keys-days")) daggerIgnored("--output-keys-days", val) //
         else if (eq(key, "runners")) c.runners = try count(val) //
         else if (eq(key, "admission")) c.admission = try boolean(val) //
         else if (eq(key, "shared-memory-budget")) c.shared_memory_budget = try boolean(val) //
@@ -1024,7 +988,6 @@ pub const Config = struct {
         else if (eq(key, "mem-margin-percent")) l.margin_percent = try percent(val) //
         else if (eq(key, "max-mem-pressure")) l.max_pressure = try percent(val) //
         else if (eq(key, "max-swap-growth-mb")) l.max_swap_growth_mb = try num(u32, val) //
-        else if (eq(key, "min-engine-headroom-mb")) daggerIgnored("--min-engine-headroom-mb", val) //
         else if (eq(key, "priority-policy")) c.priority_policy = val //
         else if (eq(key, "priority-default")) l.priority.default = try level(val) //
         else if (eq(key, "priority-env-max")) l.priority.env_max = try level(val) //
@@ -1032,7 +995,6 @@ pub const Config = struct {
         else if (eq(key, "priority-freeze")) l.priority.freeze = try boolean(val) //
         else if (eq(key, "priority-freeze-pressure")) l.priority.freeze_pressure = try percent(val) * 100 //
         else if (eq(key, "priority-freeze-max-secs")) l.priority.freeze_max_ms = try secs(val) *| std.time.ms_per_s //
-        else if (eq(key, "engine-cgroup")) daggerIgnored("--engine-cgroup", val) //
         else if (eq(key, "stop-grace-secs")) c.stop_grace_secs = try secs(val) //
         else if (eq(key, "idle-exit")) c.idle_exit_secs = try duration(val) //
         else if (eq(key, "trusted-refs")) c.trusted_refs = val //
@@ -1131,49 +1093,6 @@ pub const Config = struct {
         else
             return false;
         return rest.len > 0 and std.mem.indexOfAny(u8, rest, "/?# ") == null;
-    }
-
-    /// `RUNNER_ENGINE`, `RUNNER_BACKEND`: settings of the Dagger backend, which is gone. The one
-    /// value that names what the runner now does anyway (`none`, `native`) is taken, with a
-    /// warning to remove it; any other is refused, so that a pool set up for Dagger does not start
-    /// natively without its operator knowing (`error.DaggerRemoved`, `explain`).
-    fn daggerSetting(name: []const u8, val: []const u8, native: []const u8) error{DaggerRemoved}!void {
-        if (!std.mem.eql(u8, val, native)) return error.DaggerRemoved;
-        daggerDefault(name, val);
-    }
-
-    /// `RUNNER_DAGGER_NESTING`: off is taken, with a warning to remove it; on is refused, as there
-    /// is no engine for a step's `dagger call` (`daggerSetting`).
-    fn daggerNesting(name: []const u8, val: []const u8) error{ DaggerRemoved, InvalidBool }!void {
-        if (try boolean(val)) return error.DaggerRemoved;
-        daggerDefault(name, val);
-    }
-
-    fn daggerDefault(name: []const u8, val: []const u8) void {
-        logfmt.warn("config", "setting={f} value={f} detail={f}", .{
-            logfmt.q(name),
-            logfmt.q(val),
-            logfmt.q("how every runner runs now that the Dagger backend is gone; the setting can be removed"),
-        });
-    }
-
-    fn databaseIgnored(name: []const u8) void {
-        // Without the value: it can hold a password.
-        logfmt.warn("config", "setting={f} ignored=true detail={f}", .{
-            logfmt.q(name),
-            logfmt.q("the Postgres mode is gone: jobs' logs go to the journal; it can be removed"),
-        });
-    }
-
-    /// A setting only the Dagger backend read (its engine, its output keys, the admission gate's
-    /// hold on the engine's memory): ignored, with a warning to remove it, as it changes nothing
-    /// a native runner does (unlike `daggerSetting`'s, which would change what runs).
-    fn daggerIgnored(name: []const u8, val: []const u8) void {
-        logfmt.warn("config", "setting={f} value={f} ignored=true detail={f}", .{
-            logfmt.q(name),
-            logfmt.q(val),
-            logfmt.q("a setting of the Dagger backend, which is gone; it can be removed"),
-        });
     }
 
     fn minFree(s: []const u8) error{InvalidNativeMinFree}!u8 {
@@ -1338,38 +1257,6 @@ test "DOCKER_HOST" {
     try std.testing.expectEqualStrings("/run/user/1000/docker.sock", (try Config.load(&env, &.{"runner"})).docker_socket);
 }
 
-test "Dagger's settings: what the runner does anyway is taken, anything else refused" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    // A pool already set up natively keeps starting (with a warning to drop the settings).
-    try env.put("RUNNER_BACKEND", "native");
-    try env.put("RUNNER_ENGINE", "none");
-    try env.put("RUNNER_DAGGER_NESTING", "false");
-    _ = try Config.load(&env, &.{ "runner", "--backend=native", "--engine=none", "--dagger-nesting=0" });
-    // A pool set up for Dagger stops at start, rather than running its jobs natively unasked.
-    for ([_][2][]const u8{
-        .{ "RUNNER_BACKEND", "dagger" },
-        .{ "RUNNER_ENGINE", "direct" },
-        .{ "RUNNER_ENGINE", "cli" },
-        .{ "RUNNER_DAGGER_NESTING", "true" },
-    }) |kv| {
-        var e = try env.clone(std.testing.allocator);
-        defer e.deinit();
-        try e.put(kv[0], kv[1]);
-        try std.testing.expectError(error.DaggerRemoved, Config.load(&e, &.{"runner"}));
-    }
-    for ([_][:0]const u8{ "--backend=dagger", "--engine=direct", "--engine=cli", "--dagger-nesting=true" }) |flag|
-        try std.testing.expectError(error.DaggerRemoved, Config.load(&env, &.{ "runner", flag }));
-    try env.put("RUNNER_DAGGER_NESTING", "maybe");
-    try std.testing.expectError(error.InvalidBool, Config.load(&env, &.{"runner"}));
-    // The operator is told what changed, and what to do about it.
-    const why = Config.explain(error.DaggerRemoved).?;
-    for ([_][]const u8{ "Dagger backend is gone", "Remove RUNNER_BACKEND, RUNNER_ENGINE and RUNNER_DAGGER_NESTING", "fail in Set up job" }) |part|
-        try std.testing.expect(std.mem.indexOf(u8, why, part) != null);
-}
-
 test "--runners and RUNNER_COUNT" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
@@ -1381,16 +1268,6 @@ test "--runners and RUNNER_COUNT" {
     try std.testing.expectEqual(@as(u32, 20), (try Config.load(&env, &.{ "runner", "--runners=20" })).runners);
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{ "runner", "--runners", "0" }));
     try std.testing.expect((try Config.load(&env, &.{ "runner", "--once" })).once);
-}
-
-test "a setting of the Postgres mode, which is gone, does not stop the runner" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    try env.put("DATABASE_URL", "postgres://u:p@h/db");
-    try env.put("LOG_FLUSH_MS", "not a number");
-    _ = try Config.load(&env, &.{ "runner", "--database-url=postgres://u:p@h/db" });
 }
 
 test "--check needs no credentials, and still stops on a bad setting" {
@@ -1467,28 +1344,6 @@ test "enforce_volatile: on by default, the variable turns it off, the flag overr
     try env.put("RUNNER_ENFORCE_VOLATILE", "false");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).enforce_volatile);
     try std.testing.expect((try Config.load(&env, &.{ "runner", "--enforce-volatile=true" })).enforce_volatile);
-}
-
-test "the Dagger backend's other settings are ignored, whatever their value" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("GH_TOKEN", "t");
-    try env.put("GH_SCOPE", "o/r");
-    const plain = try Config.load(&env, &.{"runner"});
-    // Nothing a native runner does depends on them, so a pool's old settings do not stop it, even
-    // a value they would once have refused.
-    for ([_][]const u8{
-        "DAGGER_CMD",                    "RUNNER_ENGINE_CONTAINER",       "RUNNER_ENGINE_HOST",
-        "RUNNER_ENGINE_SILENCE_TIMEOUT", "RUNNER_OUTPUT_KEYS",            "RUNNER_OUTPUT_KEYS_MAX_MS",
-        "RUNNER_OUTPUT_KEYS_DAYS",       "RUNNER_MIN_ENGINE_HEADROOM_MB", "RUNNER_ENGINE_CGROUP",
-    }) |name| try env.put(name, "not a number");
-    const c = try Config.load(&env, &.{
-        "runner",                 "--dagger-cmd=x",             "--engine-container=x",
-        "--engine-host=x",        "--engine-silence-timeout=x", "--output-keys=x",
-        "--output-keys-max-ms=x", "--output-keys-days=x",       "--min-engine-headroom-mb=x",
-        "--engine-cgroup=x",
-    });
-    try std.testing.expectEqual(plain.admission_limits, c.admission_limits);
 }
 
 test "the stop grace: ten minutes by default, in seconds, 0 for none, at most a day" {
@@ -1990,7 +1845,8 @@ test "the memory gate is on by default, with limits from the environment or flag
     }, set.admission_limits);
     const native = try Config.load(&env, &.{ "runner", "--native-mem-per-job-mb=0" });
     try std.testing.expectEqual(@as(u32, 0), native.admission_limits.native_per_job_mb);
-    try std.testing.expectError(error.UnknownFlag, Config.load(&env, &.{ "runner", "--mem-per-job-mb=1" }));
+    for ([_][:0]const u8{ "--mem-per-job-mb=1", "--backend=native", "--database-url=x" }) |gone|
+        try std.testing.expectError(error.UnknownFlag, Config.load(&env, &.{ "runner", gone }));
     try std.testing.expectError(error.InvalidNumber, Config.load(&env, &.{ "runner", "--max-mem-pressure=101" }));
     try env.put("RUNNER_ADMISSION", "false");
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).admission);

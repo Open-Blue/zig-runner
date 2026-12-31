@@ -2172,8 +2172,7 @@ const Persist = struct {
 };
 
 /// What the estimates were measured on: a machine's memory accounting differs from another's, so a
-/// file written elsewhere is wrong here (#407). So is one the Dagger backend wrote (`backend
-/// dagger`), whose engine read a job as something else.
+/// file written elsewhere is wrong here (#407).
 const Identity = struct {
     machine_buf: [64]u8 = undefined,
     machine_len: usize = 0,
@@ -2231,10 +2230,7 @@ const Restore = union(enum) {
 /// v3 adds `Entry.held` to each line. A v2 file is read as it was (held 0), so an upgrade keeps
 /// what was learned; v3 is written, so an older runner reading it refuses it by its version and
 /// learns again, as it does for any file it does not know.
-///
-/// Up to v1.2.0 the file also held the Dagger engine's table (`e engine` lines), and `B` runs
-/// (beside other jobs on the engine). Those are checked as before and dropped: the format is
-/// unchanged, and a runner of v1.2.0 reads what this one writes (no `engine` lines, `B 0 0`).
+/// `B`, always empty, is where v1.2.0 kept another backend's runs: it stays, so v3 is one format.
 const file_header = "zig-runner memory gate v3";
 const file_header_v2 = "zig-runner memory gate v2";
 const file_header_prefix = "zig-runner memory gate ";
@@ -2250,7 +2246,6 @@ fn render(w: *std.Io.Writer, id: Identity, t: *const Learned) std.Io.Writer.Erro
     for (t.entries[0..t.len]) |*e| {
         try w.print("e native {x:0>16} {d}", .{ e.key, e.used });
         try writeRuns(w, 'A', &e.took);
-        // What a runner of v1.2.0 reads as runs beside other jobs on the engine.
         try writeRuns(w, 'B', &.{});
         try writeRuns(w, 'R', &e.ran);
         try w.print(" H {d}\n", .{e.held});
@@ -2265,8 +2260,7 @@ fn writeRuns(w: *std.Io.Writer, tag: u8, runs: *const Learned.Runs) std.Io.Write
 const FileError = error{ Format, WrongVersion, Foreign };
 
 /// The table in `text` if it is a file for `id`: all of it or an error, for half a file would
-/// teach estimates that are not any run's. The Dagger engine's table of a file from v1.2.0 or
-/// before is checked as the rest and dropped.
+/// teach estimates that are not any run's.
 fn parseTable(text: []const u8, id: Identity, out: *Learned, why: *[]const u8) FileError!void {
     var lines = std.mem.splitScalar(u8, text, '\n');
     const first = lines.next() orelse return error.Format;
@@ -2275,7 +2269,6 @@ fn parseTable(text: []const u8, id: Identity, out: *Learned, why: *[]const u8) F
         return if (std.mem.startsWith(u8, first, file_header_prefix)) error.WrongVersion else error.Format;
     }
     var file: Identity = .{};
-    var dagger = false;
     for (0..3) |_| {
         var words = std.mem.tokenizeScalar(u8, lines.next() orelse return error.Format, ' ');
         const key = words.next() orelse return error.Format;
@@ -2288,37 +2281,22 @@ fn parseTable(text: []const u8, id: Identity, out: *Learned, why: *[]const u8) F
         } else if (std.mem.eql(u8, key, "memory_mb")) {
             file.memory_mb = std.fmt.parseInt(u64, value, 10) catch return error.Format;
         } else if (std.mem.eql(u8, key, "backend")) {
-            if (std.mem.eql(u8, value, "dagger")) {
-                dagger = true;
-            } else if (!std.mem.eql(u8, value, "native")) return error.Format;
+            if (!std.mem.eql(u8, value, "native")) return error.Format;
         } else return error.Format;
     }
     if (id.mismatch(file)) |reason| {
         why.* = reason;
         return error.Foreign;
     }
-    if (dagger) {
-        why.* = "it was written by the Dagger backend";
-        return error.Foreign;
-    }
-    // The engine's entries, read only to be checked.
-    var engine: Learned = .{};
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         if (!std.mem.eql(u8, words.next() orelse return error.Format, "e")) return error.Format;
-        const which = words.next() orelse return error.Format;
-        const table = if (std.mem.eql(u8, which, "engine"))
-            &engine
-        else if (std.mem.eql(u8, which, "native"))
-            out
-        else
-            return error.Format;
-        if (table.len == Learned.capacity) return error.Format;
+        if (!std.mem.eql(u8, words.next() orelse return error.Format, "native")) return error.Format;
+        if (out.len == Learned.capacity) return error.Format;
         var e: Learned.Entry = .{ .key = 0 };
         e.key = std.fmt.parseInt(u64, words.next() orelse return error.Format, 16) catch return error.Format;
         e.used = std.fmt.parseInt(u64, words.next() orelse return error.Format, 10) catch return error.Format;
-        // Runs beside other jobs on the engine: none in a native entry, and not used if there were.
         var beside: Learned.Runs = .{};
         inline for (.{ .{ "A", &e.took, 1 << 20 }, .{ "B", &beside, 1 << 20 }, .{ "R", &e.ran, Learned.max_run_ms } }) |run| {
             try parseRuns(&words, run[0], run[1], run[2]);
@@ -2329,10 +2307,10 @@ fn parseTable(text: []const u8, id: Identity, out: *Learned, why: *[]const u8) F
             if (e.held > 1 << 20) return error.Format;
         }
         if (words.next() != null) return error.Format;
-        if (table.find(e.key) != null) return error.Format;
-        table.entries[table.len] = e;
-        table.len += 1;
-        table.tick = @max(table.tick, e.used);
+        if (out.find(e.key) != null) return error.Format;
+        out.entries[out.len] = e;
+        out.len += 1;
+        out.tick = @max(out.tick, e.used);
     }
 }
 
@@ -5224,10 +5202,9 @@ test "a file from another machine, memory, backend or format, or a damaged one, 
     try std.testing.expectEqual(Restore{ .loaded = 1 }, again.restore(fix.stateFile()));
 
     const bad = [_]struct { []const u8, []const u8 }{
-        // The Dagger backend's: its engine read a job as something else.
-        .{ "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend dagger\ne engine 0000000000000001 1 A 1 1 5 B 0 0 R 0 0 H 0\n", "it was written by the Dagger backend" },
-        // A damaged line of the engine's table spoils the file, as any other line does.
-        .{ "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend native\ne engine 0000000000000001 1 A 1 1 5 B 9 0 R 0 0 H 0\n", "it is not a memory gate file, or is damaged" },
+        // Another backend's, or a line of its table, which v1.2.0 and before wrote.
+        .{ "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend dagger\n", "it is not a memory gate file, or is damaged" },
+        .{ "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend native\ne engine 0000000000000001 1 A 1 1 5 B 0 0 R 0 0 H 0\n", "it is not a memory gate file, or is damaged" },
         // The last format, without the run times: not used, and warned of.
         .{ "zig-runner memory gate v1\nmachine abc123\nmemory_mb 8000\nbackend native\ne native 0000000000000001 1 A 1 1 5 B 0 0\n", "it is in another format version" },
         .{ "", "it is not a memory gate file, or is damaged" },
@@ -6027,44 +6004,6 @@ test "raised at once, lowered by an eighth a run: the estimate does not fall in 
     // The smallest size still falls, and stops at the window.
     try std.testing.expectEqual(@as(u32, 64), l.record(8, 64));
     try std.testing.expectEqual(@as(u32, 64), l.record(8, 64));
-}
-
-test "a file v1.2.0 wrote, with the Dagger engine's table, loads its native entries, and v1.2.0 reads what is written back (#732)" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    var fix: KeptFixture = .{ .sub_path = &tmp.sub_path };
-    // As v1.2.0's `render` wrote it: the engine's table first (here a run beside another job,
-    // and the native heavy job's name, which the engine knew apart), then the native table.
-    const header = "zig-runner memory gate v3\nmachine abc123\nmemory_mb 8000\nbackend native\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "memory-gate", .data = header ++
-        "e engine 0000000000000007 3 A 0 0 B 2 2 2970 3170 R 1 1 90000 H 0\n" ++
-        "e engine 00000000000000aa 4 A 1 1 1600 B 0 0 R 0 0 H 0\n" ++
-        "e native 00000000000000aa 5 A 2 2 2600 900 B 0 0 R 1 1 270000 H 1800\n" ++
-        "e native 00000000000000bb 6 A 1 1 200 B 0 0 R 1 1 4000 H 0\n" });
-    var slots: [2]Admission.Slot = undefined;
-    var pool = try fix.pool(tmp.dir, &slots, "abc123\n", 8000);
-    try std.testing.expectEqual(Restore{ .loaded = 2 }, pool.restore(fix.stateFile()));
-    // The native entries, as they were: the engine's 1600 for the same name is not used.
-    try std.testing.expectEqual(@as(?u32, 2600), pool.learned.estimate(0xaa));
-    try std.testing.expectEqual(@as(?u32, 270_000), pool.runMs(0xaa));
-    try std.testing.expectEqual(@as(u32, 1800), pool.learned.entries[0].held);
-    try std.testing.expectEqual(@as(?u32, 200), pool.learned.estimate(0xbb));
-    // A name only the engine knew is not known.
-    try std.testing.expectEqual(@as(?u32, null), pool.learned.estimate(7));
-    try std.testing.expectEqual(@as(?u32, null), pool.runMs(7));
-
-    // Written back: the native table alone, in the lines v1.2.0 reads (its `B` runs empty).
-    pool.persist.?.dirty = true;
-    pool.flush();
-    var buf: [file_max_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings(header ++
-        "e native 00000000000000aa 7 A 2 2 2600 900 B 0 0 R 1 1 270000 H 1800\n" ++
-        "e native 00000000000000bb 8 A 1 1 200 B 0 0 R 1 1 4000 H 0\n", try std.Io.Dir.cwd().readFile(io, fix.stateFile(), &buf));
-    var again_slots: [2]Admission.Slot = undefined;
-    var again = try fix.pool(tmp.dir, &again_slots, "abc123\n", 8000);
-    try std.testing.expectEqual(Restore{ .loaded = 2 }, again.restore(fix.stateFile()));
-    try expectSameLearned(&pool.learned, &again.learned);
 }
 
 test "the held size is kept in the file, and a file from before it still loads as it was" {

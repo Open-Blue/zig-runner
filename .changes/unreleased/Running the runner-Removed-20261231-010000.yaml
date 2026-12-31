@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Removed
+body: 'The settings of the old Dagger and Postgres modes, such as `RUNNER_BACKEND`, `RUNNER_ENGINE` and `DATABASE_URL`. In the environment they do nothing; a runner given their flags does not start.'
+time: 2026-12-31T01:00:00.000000-05:00
+custom:
+    PR: "1037"
