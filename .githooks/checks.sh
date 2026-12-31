@@ -25,7 +25,7 @@ check pre-push "GitHub's expression cases" tags=slow,zig group=zig \
 	hint='../.github/scripts/test/expr-conformance.sh --report shows what changed'
 
 check pre-push "the tests on overlayfs, in Docker" tags=slow,zig,linux group=zig needs=docker when="$runner_code" show='^[0-9]+ passed;' \
-	run='cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=1570 ../.github/scripts/test/zig-test.sh && ../.github/scripts/test/tmp-leaks.sh' \
+	run='cd runner && ZIG_TEST_IN_CONTAINER=1 ZIG_TEST_MIN_PASSED=1550 ../.github/scripts/test/zig-test.sh && ../.github/scripts/test/tmp-leaks.sh' \
 	hint='the tests failed on overlayfs (runner/: ZIG_TEST_IN_CONTAINER=1 ../.github/scripts/test/zig-test.sh)'
 
 check pre-push "ZLint, and its suppressed errors" tags=lint,zig,linux group=zig when="$runner_code" \

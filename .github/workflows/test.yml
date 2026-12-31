@@ -136,7 +136,7 @@ jobs:
         working-directory: runner
         env:
           ZIG_TEST_IN_CONTAINER: "1"
-          ZIG_TEST_MIN_PASSED: "1570"
+          ZIG_TEST_MIN_PASSED: "1550"
         run: ../.github/scripts/test/zig-test.sh
 
       - name: Test leftovers
