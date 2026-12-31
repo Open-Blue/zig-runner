@@ -274,3 +274,21 @@ jobs:
             ${{ runner.temp }}/forge-live/run-*/runner-lost.log
             ${{ runner.temp }}/forge-live/run-*/proxy.log
           if-no-files-found: ignore
+
+  forge-live-gate:
+    name: Live Gitea and Forgejo
+    needs: [changes, forge-live-build, forge-live]
+    if: >-
+      ${{ always() && github.event_name == 'merge_group'
+      && needs.changes.outputs.code != 'false' && needs.forge-live.result != 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: A live check did not pass
+        env:
+          BUILD: ${{ needs.forge-live-build.result }}
+          LIVE: ${{ needs.forge-live.result }}
+        run: |
+          echo "::error title=live checks::Live runner build: $BUILD; Live gitea and forgejo: $LIVE (this run's jobs of those names say why)"
+          exit 1

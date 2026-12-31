@@ -28,4 +28,6 @@ job on the pull request too: it asked for every scarce machine twice.
 - Every check the ruleset requires must run on pull requests and in the queue, or be skipped there.
   `check-names.sh` fails otherwise.
 - History is linear: the queue rebases, and merge commits are refused.
+- The root tests and the live Gitea and Forgejo checks run as several jobs. A job that waits for
+  them is the required check, as a skipped matrix job reports a name without its values.
 - Workflow changes that skip a job skip a gate. A skipped required check counts as passed.
