@@ -275,6 +275,9 @@ IN
 		local inputs=${2:-'{}'}
 		api -o /dev/null -X POST -d "{\"ref\":\"main\",\"inputs\":$inputs}" "$url/api/v1/repos/zradmin/main/actions/workflows/$1.yml/dispatches"
 	}
+	rerun() {
+		api -o /dev/null -X POST "$url/api/v1/repos/zradmin/main/actions/runs/$1/rerun"
+	}
 	fork_pr() {
 		api -o /dev/null -X POST -d '{"username":"zrfork"}' "$url/api/v1/orgs"
 		api -o /dev/null -X POST -d '{"organization":"zrfork"}' "$url/api/v1/repos/zradmin/main/forks"
@@ -300,8 +303,16 @@ IN
 	done
 	run_one cache-pr success "$(latest)" fork_pr
 	run_one cache-check success "$(latest)" dispatch cache-check
-	run_one replay success "$(latest)" dispatch replay '{"again":"no"}'
-	run_one replay success "$(latest)" dispatch replay '{"again":"yes"}'
+	run_one replay success "$(latest)" dispatch replay
+	run_one replay success "$(latest)" dispatch replay
+	if [[ $forge == gitea ]]; then
+		again=$(latest)
+		run_one "replay (re-run)" success $((again - 1)) rerun "$again"
+		if ! grep -aqE 'job [0-9]+: [1-9][0-9]* of [0-9]+ steps replayed' "$out/runner.log"; then
+			echo "forge-live: gitea: the re-run replayed no step" >&2
+			failed=1
+		fi
+	fi
 	run_one burst success "$(latest)" dispatch burst
 	if ((batch)) && ! grep -aqE "the instance sent [23] tasks for [23] runner" "$out/runner.log"; then
 		echo "forge-live: $forge burst: the three jobs did not come in one fetch (taskCapacity)" >&2
