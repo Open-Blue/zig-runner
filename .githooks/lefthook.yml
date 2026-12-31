@@ -87,6 +87,11 @@ pre-push-checks:
       run: |-
         "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'private by default'
       fail_text: "a pub declaration only its own file names: make it private (.github/scripts/lint/needless-pub.sh lists them)"
+    - name: "files, not strings"
+      tags: [fast, zig]
+      run: |-
+        "${ZR_HOOKS_DIR:-.githooks}"/lib/check.sh pre-push 'files, not strings'
+      fail_text: "a file written as a string outside tests: move it to runner/src/embedded and use @embedFile (.github/scripts/lint/inline-files.sh shows where)"
     - name: "one log format"
       tags: [fast, zig]
       run: |-

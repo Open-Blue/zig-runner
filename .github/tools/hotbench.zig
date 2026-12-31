@@ -320,18 +320,7 @@ const expressions = [_]Case{
 };
 
 fn contexts(gpa: std.mem.Allocator) ![]const expr.Value.Entry {
-    const json =
-        \\{"github": {"event_name": "pull_request", "ref": "refs/pull/281/merge", "repository": "Open-Blue/zig-runner",
-        \\   "sha": "0123456789abcdef0123456789abcdef01234567", "run_attempt": 2,
-        \\   "event": {"pull_request": {"number": 281, "base": {"sha": "1111111111111111111111111111111111111111"},
-        \\     "head": {"repo": {"fork": false}},
-        \\     "labels": [{"name": "packaging"}, {"name": "ci:full"}, {"name": "security"}]},
-        \\     "commits": [{"message": "one"}, {"message": "two"}, {"message": "three"}]}},
-        \\ "runner": {"os": "Linux", "arch": "X64", "temp": "/tmp/runner"},
-        \\ "matrix": {"zig": "0.17.0", "target": "x86_64-linux-musl"},
-        \\ "env": {"FORCE": "no", "MATRIX": "{\"include\": [{\"os\": \"ubuntu-26.04\"}, {\"os\": \"ubuntu-26.04-arm\"}]}"},
-        \\ "steps": {"scope": {"outputs": {"run": "true"}, "outcome": "success", "conclusion": "success"}}}
-    ;
+    const json = @embedFile("hotbench.json");
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, gpa, json, .{});
     return (try expr.fromJsonValue(gpa, parsed)).object;
 }

@@ -1,0 +1,7 @@
+
+Done: runner {s} is registered and its service is running.
+  It runs jobs with:  runs-on: [{s}]
+  It takes jobs from: main and tags starting with v. Any other job, pull requests too, fails.
+  Settings:           {s}
+  Log:                journalctl -u zig-runner@{s} -f
+Run setup again to add another runner to this machine.

@@ -37,51 +37,9 @@ const unit = @embedFile("service_unit");
 
 /// The rule docs/running.md gives for `forward-policy`, made again at each boot. After
 /// nftables.service, whose start empties the ruleset.
-pub const firewall_unit =
-    \\[Unit]
-    \\Description=Drop traffic this machine would pass between its neighbours (zig-runner setup)
-    \\After=nftables.service
-    \\
-    \\[Service]
-    \\Type=oneshot
-    \\RemainAfterExit=yes
-    \\ExecStart=nft "add table ip filter; add chain ip filter FORWARD { type filter hook forward priority 0; policy drop; }"
-    \\ExecStart=nft add rule ip filter FORWARD iifname "incusbr0" accept
-    \\ExecStart=nft add rule ip filter FORWARD oifname "incusbr0" ct state established,related accept
-    \\
-    \\[Install]
-    \\WantedBy=multi-user.target
-    \\
-;
+pub const firewall_unit = @embedFile("embedded/zig-runner-firewall.service");
 
-pub const usage =
-    \\Usage: sudo zig-runner setup --url=URL [--token=TOKEN] [--name=NAME] [--labels=LABELS] [--firewall] [--vm]
-    \\
-    \\Adds a self-hosted runner to this machine and starts it as a systemd service of its own.
-    \\Each run adds one more, for the same repository or another.
-    \\
-    \\  --url=URL        the page of your repository or organization on GitHub, or on a Gitea or
-    \\                   Forgejo instance: https://github.com/OWNER/REPO, https://git.example.com/ORG.
-    \\                   The address of an instance alone is for all of it
-    \\  --token=TOKEN    a runner registration token. Without it, setup offers to make one with
-    \\                   your GitHub login (the gh CLI), or shows the page to copy it from.
-    \\                   A personal access token works too: setup makes one with it, which needs
-    \\                   "Administration: Read and write" on the repository ("Self-hosted runners:
-    \\                   Read and write" on an organization). So does a Gitea or Forgejo access
-    \\                   token, with write:repository, write:organization, write:user or (all of the
-    \\                   instance) write:admin. Neither is kept.
-    \\                   With --token=- it is read from standard input
-    \\  --name=NAME      the runner's name here (default the repository's, then REPO-2, REPO-3)
-    \\  --labels=LABELS  what jobs name in runs-on (default self-hosted,linux,zig)
-    \\  --firewall       add the firewall rule a machine without one needs, without asking
-    \\
-    \\  --vm             put the runner in a virtual machine of its own (Incus), which starts with
-    \\                   this machine
-    \\  --cpus=N         its processors (default 4)
-    \\  --memory=SIZE    its memory (default 8GiB, or half of a smaller machine's)
-    \\  --overcommit     make it though this machine's memory or disk may not be enough for all
-    \\
-;
+pub const usage = @embedFile("embedded/setup-usage.txt");
 
 pub const Options = struct {
     url: []const u8 = "",
@@ -252,14 +210,7 @@ fn hasVersion(arena: Allocator, body: []const u8) bool {
 fn settingsText(arena: Allocator, name: []const u8, target: Target, labels: []const u8) Allocator.Error![]const u8 {
     var where: std.ArrayList(u8) = .empty;
     for (try target.settings(arena)) |line| try where.print(arena, "{s}={s}\n", .{ line[0], line[1] });
-    return std.fmt.allocPrint(arena,
-        \\# Written by zig-runner setup. Every setting: https://github.com/Open-Blue/zig-runner/blob/main/deploy/runner.env.example
-        \\{s}RUNNER_NAME_PREFIX={s}
-        \\RUNNER_LABELS={s}
-        \\# Only jobs from these branches and tags run; any other job fails.
-        \\RUNNER_TRUSTED_REFS=refs/heads/main,refs/tags/v*
-        \\
-    , .{ where.items, name, labels });
+    return std.fmt.allocPrint(arena, @embedFile("embedded/setup-settings.env.fmt"), .{ where.items, name, labels });
 }
 
 /// The most a runner's name has here: GitHub's 64 also hold the machine's name and a suffix.
@@ -797,15 +748,8 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
         try s.say("\nThe runner is registered, but its service did not start. Its log says why:\n  journalctl -u zig-runner@{s}", .{name});
         return @backingInt(Exit.internal);
     }
-    try s.say(
-        \\
-        \\Done: runner {s} is registered and its service is running.
-        \\  It runs jobs with:  runs-on: [{s}]
-        \\  It takes jobs from: main and tags starting with v. Any other job, pull requests too, fails.
-        \\  Settings:           {s}
-        \\  Log:                journalctl -u zig-runner@{s} -f
-        \\Run setup again to add another runner to this machine.
-    , .{ registered, o.labels, settings_path, name });
+    try s.out.print(@embedFile("embedded/setup-done.txt.fmt"), .{ registered, o.labels, settings_path, name });
+    try s.out.flush();
     return @backingInt(Exit.done);
 }
 

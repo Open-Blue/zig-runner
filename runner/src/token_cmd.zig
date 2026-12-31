@@ -27,25 +27,7 @@ pub const command = "token";
 /// until it has registered (`RUNNER_GITEA_REGISTRATION_TOKEN`).
 pub const forge_setting = "RUNNER_GITEA_REGISTRATION_TOKEN";
 
-pub const usage =
-    \\Usage: zig-runner token [--env-file=PATH] [--scope=SCOPE] [--write=FILE]
-    \\
-    \\Makes a runner registration token with the credential the runner's settings hold
-    \\(the environment, or --env-file) and prints it alone on stdout.
-    \\
-    \\  --env-file=PATH  read the settings from an env file, as the runner does
-    \\  --scope=SCOPE    where the token registers runners:
-    \\                     GitHub: repo:<owner>/<name> or org:<name> (default GH_SCOPE)
-    \\                     Gitea, Forgejo: repo:<owner>/<name>, org:<name>, user or admin
-    \\  --write=FILE     set RUNNER_GITEA_REGISTRATION_TOKEN in the env file FILE (written
-    \\                   anew with mode 0600, its other lines kept) instead of printing it
-    \\
-    \\GitHub uses GH_TOKEN or the GitHub App (GH_APP_*). Gitea and Forgejo use
-    \\RUNNER_GITEA_API_TOKEN, an access token of an owner or admin of the scope (Gitea:
-    \\write:repository, write:organization, write:user or write:admin to match).
-    \\See docs/running.md, "Get a token".
-    \\
-;
+pub const usage = @embedFile("embedded/token-usage.txt");
 
 pub const Options = struct {
     scope: ?[]const u8 = null,

@@ -170,12 +170,7 @@ fn extractScriptFrom(arena: Allocator, mount: []const u8, from: []const u8) ![]c
     // below run after the walk, which a non-root job user cannot make through one. In an image with
     // no `find` (`checkout.stamp_script`), `chmod -R` does it: it too changes a directory before it
     // reads it, and `X` is the executables' and directories'.
-    try w.writer.writeAll("if command -v find >/dev/null; then\n" ++
-        "find . -type d ! -perm -700 -exec chmod u+rwx {} \\;\n" ++
-        "find . -type d -exec chmod 755 {} +\n" ++
-        "find . -type f -perm -100 -exec chmod 755 {} +\n" ++
-        "find . -type f ! -perm -100 -exec chmod 644 {} +\n" ++
-        "else\nchmod -R a=rX,u+w .\nfi\n");
+    try w.writer.writeAll(@embedFile("../embedded/tarball-modes.sh"));
     try w.writer.writeAll(checkout.stamp_script);
     return w.written();
 }

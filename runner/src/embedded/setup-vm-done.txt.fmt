@@ -1,0 +1,8 @@
+
+Done: runner {[runner]s} is registered and running in the virtual machine {[machine]s}.
+  It runs jobs with:  runs-on: [{[labels]s}]
+  It takes jobs from: main and tags starting with v. Any other job, pull requests too, fails.
+  Log:                sudo incus exec {[machine]s} -- journalctl -u zig-runner@{[name]s} -f
+  A shell in it:      sudo incus exec {[machine]s} -- bash
+  Delete it:          sudo incus delete --force {[machine]s}, then remove the runner on its page
+Run setup --vm again to add another.

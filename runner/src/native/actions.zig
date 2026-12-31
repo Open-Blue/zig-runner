@@ -235,7 +235,7 @@ pub const git_config_path = "/etc/zig-runner-gitconfig";
 /// Only the runner's own fetches read this file; a job's own git keeps its defaults.
 pub const git_config_file: sandbox.Spec.File = .{
     .path = git_config_path,
-    .contents = "[safe]\n\tdirectory = *\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n",
+    .contents = @embedFile("../embedded/gitconfig"),
 };
 
 test "the runner's git config turns off git's automatic maintenance and gc, as git reads it" {

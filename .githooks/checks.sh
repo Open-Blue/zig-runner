@@ -40,6 +40,10 @@ check pre-push "private by default" tags=fast,zig \
 	run='.github/scripts/lint/needless-pub.sh' \
 	hint='a pub declaration only its own file names: make it private (.github/scripts/lint/needless-pub.sh lists them)'
 
+check pre-push "files, not strings" tags=fast,zig \
+	run='.github/scripts/lint/inline-files.sh' \
+	hint='a file written as a string outside tests: move it to runner/src/embedded and use @embedFile (.github/scripts/lint/inline-files.sh shows where)'
+
 check pre-push "one log format" tags=fast,zig \
 	run='.github/scripts/lint/log-format.sh' \
 	hint='a warning or error through std.log directly: use logfmt.warn(kind, ...) (.github/scripts/lint/log-format.sh shows where)'
