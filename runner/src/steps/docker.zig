@@ -130,7 +130,7 @@ pub fn runFor(
     defer ev.inputs = saved_inputs;
     ev.inputs = .{ .object = inputs };
     ev.diag = "";
-    const sc = try ev.scope(step_env);
+    const sc = try ev.actionScope(try ev.scope(step_env));
 
     var args: ?[]const []const u8 = null;
     if (dk.args) |list| {

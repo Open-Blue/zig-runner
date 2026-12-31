@@ -805,6 +805,27 @@ pub fn scan(line: []const u8) ?Scan {
     return .{ .before = line[0..i], .marker = m, .mark = mark };
 }
 
+/// The lines of `text` that have ended, at `\n`, `\r\n` or a lone `\r` as GitHub's runner reads
+/// them; what is left is `rest`. A `\r` at the very end is left too: a `\n` may follow it.
+const Lines = struct {
+    text: []const u8,
+    at: usize = 0,
+    /// Before here nothing ends a line.
+    from: usize = 0,
+
+    fn next(l: *Lines) ?[]const u8 {
+        const end = std.mem.indexOfAnyPos(u8, l.text, @max(l.at, l.from), "\r\n") orelse return null;
+        const cr = l.text[end] == '\r';
+        if (cr and end + 1 == l.text.len) return null;
+        defer l.at = end + @as(usize, if (cr and l.text[end + 1] == '\n') 2 else 1);
+        return l.text[l.at..end];
+    }
+
+    fn rest(l: Lines) []const u8 {
+        return l.text[l.at..];
+    }
+};
+
 /// A piece of an exec's output: its span (the exec), its stream and its text (`SpanDemux`).
 const LogRecord = struct {
     /// The span's id ("" when the record has none).
@@ -853,13 +874,12 @@ pub const SpanDemux = struct {
             gop.value_ptr.* = .{};
         }
         const span = gop.value_ptr;
+        // All but a last `\r` was read when it came.
+        const read = span.partial.items.len -| 1;
         span.partial.appendSlice(d.gpa, rec.text) catch return;
-        var start: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, span.partial.items, start, '\n')) |nl| {
-            d.line(span, std.mem.trimEnd(u8, span.partial.items[start..nl], "\r"));
-            start = nl + 1;
-        }
-        span.partial.replaceRangeAssumeCapacity(0, start, &.{});
+        var lines: Lines = .{ .text = span.partial.items, .from = read };
+        while (lines.next()) |l| d.line(span, l);
+        span.partial.replaceRangeAssumeCapacity(0, lines.at, &.{});
         // Output with no newline in it (`head -c 200M /dev/zero`) is a line that never ends: past
         // `max_line` what has come is a line of its own, rather than all of it held here. Cut
         // where no secret spans the cut (`redact.cut`): cut anywhere, a secret split between two
@@ -867,8 +887,9 @@ pub const SpanDemux = struct {
         // A workflow command is not cut before then at all: its head would be carried out as a
         // command of its own and its tail logged as text, so `::add-mask::` with a long value
         // masked the value's start and logged the rest.
-        if (span.partial.items.len >= d.max_line) {
-            const p = span.partial.items;
+        // One that ends with a `\r` has ended, whatever comes next.
+        const p = span.partial.items;
+        if (p.len >= d.max_line and p[p.len - 1] != '\r') {
             const force = p.len >= 4 * d.max_line;
             const command = std.mem.startsWith(u8, std.mem.trimStart(u8, p, &std.ascii.whitespace), "::") or
                 std.mem.indexOf(u8, p, "##[") != null;
@@ -879,7 +900,7 @@ pub const SpanDemux = struct {
             }
         }
         if (rec.eof and span.partial.items.len > 0) {
-            d.line(span, span.partial.items);
+            d.line(span, std.mem.trimEnd(u8, span.partial.items, "\r"));
             span.partial.clearRetainingCapacity();
         }
     }
@@ -917,7 +938,7 @@ pub const SpanDemux = struct {
         defer d.mu.unlock(d.sh.io);
         var it = d.spans.valueIterator();
         while (it.next()) |span| if (span.partial.items.len > 0) {
-            d.line(span, span.partial.items);
+            d.line(span, std.mem.trimEnd(u8, span.partial.items, "\r"));
             span.partial.clearRetainingCapacity();
         };
     }
@@ -1053,11 +1074,15 @@ fn replayRecorded(sh: *JobLog, step: u32, stdout: []const u8, stderr: []const u8
     var mark: ?[]const u8 = null;
     var first = true;
     for ([_][]const u8{ stdout, stderr }) |text| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |l| {
-            // After the last newline: nothing (the usual end), or a last line without one.
-            if (l.len == 0 and lines.peek() == null) break;
-            const t = std.mem.trimEnd(u8, l, "\r");
+        var lines: Lines = .{ .text = text };
+        var done = false;
+        while (!done) {
+            const t = lines.next() orelse last: {
+                // After the last newline: nothing (the usual end), or a last line without one.
+                if (lines.rest().len == 0) break;
+                done = true;
+                break :last std.mem.trimEnd(u8, lines.rest(), "\r");
+            };
             defer first = false;
             if (scan(t)) |sc| own: {
                 if (sc.marker == .service) break :own;
@@ -1641,6 +1666,52 @@ test "a long line is cut where it splits no secret" {
     SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = "then a-long-added-mask-value\n" });
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "mask-value") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "then ***") != null);
+}
+
+test "a step's lines end at a lone carriage return, live and replayed" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const begin = marker ++ "begin 1 m\n";
+    const text = "50%\r100%\r::add-mask::tok-abc123\rusing tok-abc123\r\n\r\nlast tok-abc123\r";
+    const want = "[job 0 step 1 stdout] 50%\n" ++
+        "[job 0 step 1 stdout] 100%\n" ++
+        "[job 0 step 1 stdout] using ***\n" ++
+        "[job 0 step 1 stdout] \n" ++
+        "[job 0 step 1 stdout] last ***\n";
+    // In pieces of each size, so a `\r` ends one and its `\n` starts the next; 0 replays it.
+    for (0..begin.len + text.len + 1) |size| {
+        var f: LogPathFixture = undefined;
+        f.init(a.allocator());
+        var out: std.Io.Writer.Allocating = .init(a.allocator());
+        f.log = .{ .stdout = .{ .writer = &out.writer } };
+        f.sh.mark = "m";
+        if (size == 0) replayRecorded(&f.sh, 1, begin ++ text, "") else {
+            var sd: SpanDemux = .{ .sh = &f.sh, .gpa = std.testing.allocator };
+            defer sd.deinit();
+            var pieces = std.mem.window(u8, begin ++ text, size, size);
+            while (pieces.next()) |p|
+                SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = p });
+            sd.flushPartial();
+        }
+        try std.testing.expectEqualStrings(want, out.written());
+    }
+}
+
+test "a long line whose last byte so far is a carriage return is whole, not cut" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var f: LogPathFixture = undefined;
+    f.init(a.allocator());
+    var out: std.Io.Writer.Allocating = .init(a.allocator());
+    f.log = .{ .stdout = .{ .writer = &out.writer } };
+    f.sh.mark = "m";
+    var sd: SpanDemux = .{ .sh = &f.sh, .gpa = std.testing.allocator, .max_line = 8 };
+    defer sd.deinit();
+    for ([_][]const u8{ marker ++ "begin 1 m\n", "0123456789\r", "\nabcdefghij\r", "next\n" }) |t|
+        SpanDemux.onRecord(&sd, .{ .span = "s", .stream = 1, .text = t });
+    try std.testing.expectEqualStrings("[job 0 step 1 stdout] 0123456789\n" ++
+        "[job 0 step 1 stdout] abcdefghij\n" ++
+        "[job 0 step 1 stdout] next\n", out.written());
 }
 
 test "output with no newline is cut into lines of max_line_bytes, not held whole" {

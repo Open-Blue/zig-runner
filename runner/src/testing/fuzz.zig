@@ -1309,8 +1309,8 @@ fn secretMasking(_: void, smith: *Smith) !void {
         }
     }
     if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(ar, '\n');
-    // A `\r` that ends a line is the line's end, not its text; and no line so long that it is
-    // cut without a place free of secrets (four times `max_line`: see `SpanDemux.onRecord`).
+    // No line so long that it is cut without a place free of secrets (four times `max_line`: see
+    // `SpanDemux.onRecord`).
     var text: std.ArrayList(u8) = .empty;
     var run: usize = 0;
     for (out.items) |b| {
@@ -1321,17 +1321,15 @@ fn secretMasking(_: void, smith: *Smith) !void {
             run = 0;
         }
     }
-    for (text.items[0 .. text.items.len - 1], text.items[1..]) |*b, next| {
-        if (b.* == '\r' and next == '\n') b.* = '.';
-    }
 
-    // What GitHub's runner logs for it.
+    // What GitHub's runner logs for it: a line ends at `\n`, `\r\n` or a lone `\r`. The empty line
+    // this makes of a `\r\n` adds nothing to `want`.
     var active: std.ArrayList([]const u8) = .empty;
     for (mask_list, added[0..n]) |m, add| if (!add) try active.appendSlice(ar, try redact.forms(ar, m));
     var shown: std.ArrayList([]const u8) = .empty;
     for (mask_list, added[0..n]) |m, add| if (!add) try shown.append(ar, m);
     var want: std.ArrayList(u8) = .empty;
-    var lines = std.mem.splitScalar(u8, text.items[0 .. text.items.len - 1], '\n');
+    var lines = std.mem.splitAny(u8, text.items, "\r\n");
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "::add-mask::")) {
             const value = try std.mem.replaceOwned(u8, ar, line["::add-mask::".len..], "%0A", "\n");
@@ -1364,9 +1362,9 @@ fn secretMasking(_: void, smith: *Smith) !void {
     }
     try expectSameLog(wanted, try oneSpans(ar, got.items));
 
-    // And on the console, given the lines unmasked so that the masking is its own: it shows a
-    // carriage return or a NUL in a line its own way (`sink.StdoutSink`), and any other text as it is.
-    if (std.mem.indexOfAny(u8, text.items, "\r\x00") != null) return;
+    // And on the console, given the lines unmasked so that the masking is its own: it shows a NUL
+    // in a line its own way (`sink.StdoutSink`), and any other text as it is.
+    if (std.mem.indexOfScalar(u8, text.items, 0) != null) return;
     var console_out: std.Io.Writer.Allocating = .init(ar);
     var console: sink.LogSink = .{ .stdout = .{ .writer = &console_out.writer } };
     console.setSecrets(secrets);
