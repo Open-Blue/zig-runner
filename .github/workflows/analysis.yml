@@ -522,10 +522,26 @@ jobs:
           ZIG_TEST_TIMES: "1"
         run: .github/scripts/test/zig-test.sh
 
+  compose-pin:
+    name: Compose has the newest release
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out the code and read the newest release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The image deploy/compose.yaml pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/ci/retry.sh 75 .github/scripts/release/compose-pin.sh
+
   nightly-result:
     name: Nightly result
     if: ${{ always() && github.event_name == 'schedule' }}
-    needs: [fuzz, zr-net-fuzz, valgrind, tsan-native, tsan-e2e, stress, store-stress, store-crash, full-tests]
+    needs: [fuzz, zr-net-fuzz, valgrind, tsan-native, tsan-e2e, stress, store-stress, store-crash, full-tests, compose-pin]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:

@@ -9,12 +9,11 @@
 # The name, optional (letters, digits, '-', '_', '.'; not `all`), is what pauses the rule: while a
 # file of that name is in SCALE_PAUSE_DIR (/run/zig-runner-scale), the command is not run, however
 # many jobs wait. A file `all` pauses every rule. Rules that share a command share its name.
-#   sudo touch /run/zig-runner-scale/zr-test   # before `multipass stop zr-test`
-#   sudo rm /run/zig-runner-scale/zr-test      # once it is back
+#   sudo touch /run/zig-runner-scale/builder   # before `multipass stop builder`
+#   sudo rm /run/zig-runner-scale/builder      # once it is back
 # Two rules may have the same labels only when both names have a key in SCALE_CLUSTER_KEYS_FILE
 # (docs/running.md, "Several machines"). A line without a name (`labels = command`) is a rule only
 # `all` pauses.
 #
-# cowbird's VMs: zr-test serves [self-hosted, pre-prod, x86_64], zr-qa [self-hosted, qa, x86_64].
-zr-test: pre-prod, x86_64 = sudo multipass start zr-test
-zr-qa:   qa, x86_64       = sudo multipass start zr-qa
+# Example: the VM `builder` serves [self-hosted, x86_64]. Write your own rules below.
+# builder: self-hosted, x86_64 = sudo multipass start builder
