@@ -90,8 +90,8 @@ from yours. The host needs git, Zig and Docker, and no access to the project. Op
 
 1. **Branch from `main`**, with one of these prefixes: `feature/`, `feat/`, `bugfix/`, `hotfix/`,
    `security/`, `ci/`, `release/`, `docs/`, `perf/`, `refactor/`. The prefix only sorts branches.
-2. **Read the decisions behind the files you change**, if there are any:
-   `.github/scripts/lint/docs.sh why runner/src/expr.zig`.
+2. **Read the decisions behind the part you change**, if there are any. [The docs'
+   page](docs/README.md) lists them by part.
 3. **Add a changelog entry** if a user can see the change (below).
 4. **Open a pull request**, as a draft until it is ready. To bring it up to date, rebase it. `main`
    takes no merge commits.
@@ -195,11 +195,9 @@ something works is not a decision.
 1. Copy a file in [docs/decisions/](docs/decisions/) to the next free number, as
    `NNNN-short-name.md`. Its heading starts with the same number.
 2. Write three short sections: Why, Decision, What follows. Name what you rejected.
-3. In the header, `governs` lists the parts it binds, by their names in
-   [docs/ontology/map.ttl](docs/ontology/map.ttl). Leave it out if there are none. To replace an
-   older record, list its file name without `.md` in `replaces`, and set its status to `replaced`.
-4. Run `.github/scripts/lint/docs.sh --fix`, which checks the records and rewrites
-   [docs/README.md](docs/README.md). Don't edit that page's tables by hand.
+3. Add it to the tables in [docs/README.md](docs/README.md): the decisions, and the parts it binds.
+4. To replace an older record, list its file name without `.md` in `replaces`, and set its status to
+   `replaced`.
 
 ## How CI is organised
 
@@ -207,7 +205,7 @@ A step in a workflow is mostly one script in `.github/scripts/`, so you can run 
 
 | Workflow | When | What it checks |
 |---|---|---|
-| `lint` | pull requests, queue, `main` | Formatting, linters, the changelog, the docs' map |
+| `lint` | pull requests, queue, `main` | Formatting, linters, the changelog |
 | `test` | pull requests, queue, `main` | The tests on x86_64 and arm64, and under ThreadSanitizer; as root in the queue |
 | `e2e` | queue | The built runner against GitHub, Gitea and Forgejo |
 | `release` | pull requests, queue, tags | The binaries and the image; a tag publishes them |
@@ -233,7 +231,6 @@ to docs or comments alone skips the heavy jobs.
 | Unsafe constructs ratchet | Avoid the new cast, or run `.github/scripts/lint/unsafe-ratchet.sh --update` and say why |
 | "N tests passed, fewer than expected" | Find the tests that are gone or now skip. If that is meant, lower `ZIG_TEST_MIN_PASSED` where the message's job sets it, and say why |
 | Workflow paths | A file that a workflow, a hook or [another repository](.github/outside-paths) uses has moved. Correct the path, or leave a forwarder |
-| The docs' map and index | `.github/scripts/lint/docs.sh --fix` |
 | Secrets | If it is a real secret, revoke it first. If not, allow it in `.gitleaks.toml`, saying why |
 
 ## Release

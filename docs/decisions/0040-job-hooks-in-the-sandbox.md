@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-28
-governs: [Steps]
 issues: [1016]
 ---
 

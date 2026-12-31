@@ -7,11 +7,7 @@
 - Also here: [the changelog](CHANGELOG.md), [security](SECURITY.md) and [third-party
   code](THIRD_PARTY.md).
 
-Below is the map: the parts of the runner, the words we use, and the decisions behind them. It is
-written from [ontology/](ontology/) and [decisions/](decisions/), so edit those. To list the
-decisions behind a file, run `.github/scripts/lint/docs.sh why PATH`.
-
-<!-- docs.py writes from here -->
+Below are the parts of the runner, the words we use, and the decisions behind them.
 
 ## The parts of the runner
 
@@ -101,5 +97,3 @@ decisions behind a file, run `.github/scripts/lint/docs.sh why PATH`.
 | 39 | [The cluster coordinator gives hints, and never hands out a job](decisions/0039-coordinator-gives-hints.md) | accepted | 2026-12-28 |
 | 40 | [Job hooks run in the job's sandbox, not on the machine](decisions/0040-job-hooks-in-the-sandbox.md) | accepted | 2026-12-28 |
 | 41 | [A job's containers share one network, and Docker networks are only names](decisions/0041-one-network-per-job.md) | accepted | 2026-12-28 |
-
-<!-- to here -->

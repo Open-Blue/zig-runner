@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-06
-governs: [Sandbox, JobNetwork]
 issues: [251, 716]
 ---
 

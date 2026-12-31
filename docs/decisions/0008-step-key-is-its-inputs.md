@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-11-01
-governs: [LayerStore, NativeBackend]
 issues: [268, 272]
 ---
 

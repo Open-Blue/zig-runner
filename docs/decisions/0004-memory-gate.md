@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-10-28
-governs: [Admission, Pool]
 issues: [126, 144, 361]
 ---
 

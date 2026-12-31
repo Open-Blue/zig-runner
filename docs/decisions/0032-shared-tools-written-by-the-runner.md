@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-12-19
-governs: [CacheVolumes]
 issues: [772, 837]
 ---
 

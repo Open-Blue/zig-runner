@@ -105,9 +105,6 @@ jobs:
           .github/scripts/lint/comment-lines-test.py
           .github/scripts/lint/comment-lines.py
 
-      - name: The docs' map and index
-        run: .github/scripts/lint/docs.sh
-
       - name: Tests' time limits
         run: .github/scripts/lint/test-clocks.sh
 

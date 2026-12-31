@@ -1,7 +1,6 @@
 ---
 status: accepted
 date: 2026-11-01
-governs: [DockerApi, LayerStore]
 issues: [562, 736]
 ---
 
