@@ -12200,6 +12200,10 @@ test "root runner: a step cancelled in the sandbox an earlier one left goes alon
     }
 }
 
+/// A script that leaves the processes the kernel takes next after a hog: it may kill several more
+/// before the hog's memory is free (three within a millisecond on Linux 7.3).
+const spares = "for i in $(seq 20); do sleep 600 >/dev/null 2>&1 & echo 1000 > /proc/$!/oom_score_adj; done\n";
+
 test "root runner: out of memory in the sandbox a step left takes the step or what was left, and the job goes on" {
     try requireRoot();
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -12210,35 +12214,34 @@ test "root runner: out of memory in the sandbox a step left takes the step or wh
     var cfg = try testConfig(arena, &tmp);
     const parent = try testCgroup(arena, &cfg);
     defer parent.remove(arena);
+    // A hog creeps along its limit while the kernel finds page cache of its job to reclaim, for
+    // minutes with a cold cache. So the programs are read first, by a job that their pages count to.
+    _ = try runNativeJob(arena, cfg, testJob(&.{testStep(beats ++ "python3 -c ''")}), .root);
     // Under a smaller limit the kernel delays a hog for long before it kills it (`cgroup.reclaimHigh`).
     cfg.cgroup.memory_max_mb = 512;
+    cfg.cgroup.memory_stall_ms = 0;
     const hog = "python3 -c 'x = []\nfor _ in range(128): x.append(b\"x\" * (8 << 20))\nprint(\"no limit\", \"stopped it\")'";
+    const first = beats ++ spares;
     // A step's own hog goes with its step; what an earlier step left stays.
     var after = testStep(beating);
     after.condition = "always()";
-    const own = try runNativeJob(arena, cfg, testJob(&.{ testStep(beats), testStep(hog), after }), .root);
+    const own = try runNativeJob(arena, cfg, testJob(&.{ testStep(first), testStep(hog), after }), .root);
     errdefer std.debug.print("{s}\n", .{own.text});
     try std.testing.expect(own.res.steps[1].outcome != .success);
     try std.testing.expectEqual(job_steps.Outcome.success, own.res.steps[2].outcome);
     try expectLines(own.text, &.{ "The job reached its memory limit (512 MB", "] beating" });
     try std.testing.expect(std.mem.indexOf(u8, own.text, "no limit stopped it") == null);
-    // A hog left running goes, and what holds the sandbox never does, though the kernel may kill a
-    // second process while the first one's memory is being freed (Linux 7.0). That is the largest,
-    // here the running step's, and the hog may still be ending when the next step starts: so two
-    // steps wait for its end, either of which may be taken, and only the one after them is judged.
-    const second = testStep(wait_until ++ "python3 -c 'import time; x = b\"x\" * (30 << 20); time.sleep(60)' & touch /tmp/go; wait_until '[ -s /tmp/hog ]'; kill $!");
-    var third = second;
-    third.condition = "always()";
-    var last = testStep("echo \"the hog: $(cat /tmp/hog)\"; echo \"scores: $(for p in 1 self; do cat /proc/$p/oom_score_adj; done | tr '\\n' ' ')\"; " ++ beating);
+    // A hog left running goes, and what holds the sandbox never does. The step after it waits at a
+    // FIFO: for as long as the hog takes, and with no process started at the limit.
+    var last = testStep("echo \"scores: $(for p in 1 self; do cat /proc/$p/oom_score_adj; done | tr '\\n' ' ')\"; " ++ beating);
     last.condition = "always()";
     const left = try runNativeJob(arena, cfg, testJob(&.{
-        testStep(beats ++ "(wait_until '[ -e /tmp/go ]'; " ++ hog ++ " || echo $? > /tmp/hog) >/dev/null 2>&1 &"),
-        second,
-        third,
+        testStep(first ++ "mkfifo /tmp/hog; exec 3<>/tmp/hog; (wait_until '[ -e /tmp/go ]'; " ++ hog ++ " && echo 0 >&3 || echo $? >&3) >/dev/null 2>&1 &"),
+        testStep("touch /tmp/go; exec 3<>/tmp/hog; read -r -t 600 ended <&3; echo \"the hog: $ended\""),
         last,
     }), .root);
     errdefer std.debug.print("{s}\n", .{left.text});
-    try std.testing.expectEqual(job_steps.Outcome.success, left.res.steps[3].outcome);
+    try std.testing.expectEqual(job_steps.Outcome.success, left.res.steps[2].outcome);
     try expectLines(left.text, &.{ "the hog: 137", "] beating" });
     // The sandbox's PID 1 has the runner's own score, a step's processes theirs.
     var own_buf: [16]u8 = undefined;
