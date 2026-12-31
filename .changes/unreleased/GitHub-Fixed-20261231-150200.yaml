@@ -1,0 +1,6 @@
+component: GitHub
+kind: Fixed
+body: 'A runner set up with a registration token no longer takes a rate limit or a wrong clock for its removal on GitHub, and keeps trying. A first registration that meets an outage is tried again too.'
+time: 2026-12-31T15:02:00-05:00
+custom:
+    PR: "1058"

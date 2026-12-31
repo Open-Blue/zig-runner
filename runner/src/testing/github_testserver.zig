@@ -115,6 +115,11 @@ pub const Server = struct {
     runners_unknown_token: bool,
     /// Of those, the DELETEs: registrations removed.
     runner_deletes: std.atomic.Value(u32),
+    /// What the runners' OAuth endpoint (/oauth-token) answers (set before the requests).
+    oauth_status: []const u8,
+    oauth_body: []const u8,
+    /// How many runner registrations (/actions/runner-registration) answer 503 first.
+    registration_down: u32,
     /// The Actions queue the /repos/o/r/actions/runs paths answer with (set before the requests).
     actions: Actions,
     /// Requests to those paths so far.
@@ -139,6 +144,9 @@ pub const Server = struct {
         s.runners_limited = 0;
         s.runners_refuse = false;
         s.runners_unknown_token = false;
+        s.oauth_status = "404 Not Found";
+        s.oauth_body = "";
+        s.registration_down = 0;
         s.runner_deletes = .init(0);
         s.actions = .{};
         s.actions_calls = .init(0);
@@ -435,6 +443,11 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
             ) catch return .close;
             respond(out, "201 Created", null, body);
         }
+    } else if (std.mem.eql(u8, path, "/oauth-token")) {
+        respond(out, s.oauth_status, null, s.oauth_body);
+    } else if (s.registration_down > 0 and std.mem.eql(u8, path, "/actions/runner-registration")) {
+        s.registration_down -= 1;
+        respond(out, "503 Service Unavailable", null, "");
     } else if (ScaleSet.serves(path)) {
         s.scale.answer(out, port, method, path, auth, capacity, request_body);
     } else if (std.mem.cutPrefix(u8, path, "/repos/o/r/actions/jobs/")) |id| {

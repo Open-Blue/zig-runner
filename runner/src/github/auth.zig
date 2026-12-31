@@ -4,6 +4,7 @@ const std = @import("std");
 const net_client = @import("../net_client.zig");
 const zr_net = @import("../zr_net.zig");
 const jitconfig = @import("jitconfig.zig");
+const logfmt = @import("../logfmt.zig");
 
 const Allocator = std.mem.Allocator;
 const b64url = std.base64.url_safe_no_pad;
@@ -21,6 +22,8 @@ pub const Error = error{
     BadCredentials,
     UnsupportedScheme,
     TokenRejected,
+    /// The token service does not know the runner's client: it was removed on GitHub.
+    ClientUnknown,
     BadTokenResponse,
 } ||
     Allocator.Error || net_client.Error || std.Io.Writer.Error || zr_net.SignError;
@@ -129,7 +132,9 @@ pub fn signJwt(
     return out;
 }
 
-/// Exchanges the JWT for an access token (`client_credentials` + `jwt-bearer` assertion).
+/// Exchanges the JWT for an access token (`client_credentials` + `jwt-bearer` assertion). Only
+/// OAuth's `invalid_client` is `error.ClientUnknown`, as actions/runner reads it
+/// (`BrokerMessageListener.cs`): a clock that is off, a rate limit or a proxy answers 4xx too.
 pub fn fetchAccessToken(
     arena: Allocator,
     io: std.Io,
@@ -155,7 +160,17 @@ pub fn fetchAccessToken(
         },
     });
     status_out.* = result.status;
-    if (result.status.class() != .success) return error.TokenRejected;
+    if (result.status.class() != .success) {
+        const Refused = struct { @"error": []const u8 = "", error_description: []const u8 = "" };
+        const r = std.json.parseFromSliceLeaky(Refused, arena, result.body, .{ .ignore_unknown_fields = true }) catch Refused{};
+        if (std.ascii.eqlIgnoreCase(r.@"error", "invalid_client")) return error.ClientUnknown;
+        if (r.@"error".len > 0) logfmt.warn("token_refused", "http={d} err={f} message={f}", .{
+            @backingInt(result.status),
+            logfmt.q(r.@"error"),
+            logfmt.q(r.error_description[0..@min(r.error_description.len, 200)]),
+        });
+        return error.TokenRejected;
+    }
     return parseTokenResponse(arena, result.body);
 }
 
