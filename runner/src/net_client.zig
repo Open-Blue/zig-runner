@@ -778,7 +778,6 @@ const WsInfo = extern struct {
 const ws_connecting = 0;
 const ws_closed = 3;
 const ws_text = 0;
-const ws_binary = 1;
 const ws_ping = 2;
 
 extern fn zr_net_ws_connect(c: *Handle, spec: *const WsSpec, out: *?*WsHandle, fd: *i32, msg: [*]u8, msg_cap: usize) i32;
@@ -1011,10 +1010,6 @@ pub const Ws = struct {
     /// sends), up to `send_wait`. The library writes it, in frames of `max_frame`, in the order queued.
     pub fn sendText(w: *Ws, payload: []const u8) Error!void {
         return w.send(ws_text, payload);
-    }
-
-    fn sendBinary(w: *Ws, payload: []const u8) Error!void {
-        return w.send(ws_binary, payload);
     }
 
     /// A ping, so a socket that has nothing to say for a while is not closed as idle on the way. The

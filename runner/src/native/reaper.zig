@@ -187,11 +187,3 @@ fn syncDir(dir: []const u8) void {
     defer _ = linux.close(fd);
     _ = linux.fsync(fd);
 }
-
-/// Tests: forget what was given up on.
-fn forgetStuck(io: std.Io) void {
-    mu.lockUncancelable(io);
-    defer mu.unlock(io);
-    for (stuck[0..stuck_count]) |s| gpa.free(s);
-    stuck_count = 0;
-}
