@@ -60,6 +60,8 @@ network: ?[]const u8 = null,
 /// `job.status` reads it there, as on GitHub, where the job's status changes only between the
 /// job's own steps; `job_failed` is the action's own, for its steps' `success()`.
 status_failed: ?bool = null,
+/// Inside a composite action: `scope` is then an action's (`actionScope`).
+in_action: bool = false,
 diag: []const u8 = "",
 /// Reads the job's files for `hashFiles()`, once the job's container exists.
 hash_files: ?expr.HashFiles = null,
@@ -267,13 +269,32 @@ pub fn scope(ev: *Evaluator, step_env: []const job_mod.EnvVar) !expr.Scope {
     ctxs[8] = .{ .key = "strategy", .value = ev.strategy };
     ctxs[9] = .{ .key = "vars", .value = ev.vars };
     ctxs[10] = .{ .key = "secrets", .value = .{ .object = secret_entries } };
-    return .{
+    const sc: expr.Scope = .{
         .contexts = ctxs,
         .job_failed = ev.job_failed,
         .cancelled = ev.cancelled,
         .diag = &ev.diag,
         .hash_files = ev.hash_files,
     };
+    return if (ev.in_action) ev.actionScope(sc) else sc;
+}
+
+/// `sc` as an action's own file sees it: GitHub refuses the contexts below there (actions/runner
+/// src/Runner.Worker/action_yaml.json). Gitea's and Forgejo's runners give a composite
+/// action no `secrets`, which read as empty there, but keep `vars` and `needs`.
+pub fn actionScope(ev: *const Evaluator, sc: expr.Scope) !expr.Scope {
+    const github = ev.job.github.forge == .github;
+    const withheld: []const []const u8 = if (github) &.{ "secrets", "vars", "needs" } else &.{"secrets"};
+    var kept: std.ArrayList(expr.Value.Entry) = .empty;
+    for (sc.contexts) |c| {
+        for (withheld) |w| {
+            if (std.mem.eql(u8, c.key, w)) break;
+        } else try kept.append(ev.arena, c);
+    }
+    var out = sc;
+    out.contexts = kept.items;
+    if (github) out.unsupported_contexts = withheld;
+    return out;
 }
 
 /// A template's text: a literal as it is, an expression evaluated in `sc`.

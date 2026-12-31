@@ -952,7 +952,7 @@ fn evalNode(arena: Allocator, n: *const Node, scope: Scope, level: usize) Error!
             for (scope.unsupported_contexts) |u| if (std.ascii.eqlIgnoreCase(u, name)) {
                 if (scope.diag) |d| d.* = std.fmt.allocPrint(
                     arena,
-                    "the '{s}' context is not supported yet",
+                    "the '{s}' context is not available here",
                     .{name},
                 ) catch return error.OutOfMemory;
                 return error.Unsupported;
@@ -1915,7 +1915,7 @@ test "unsupported contexts fail loudly" {
     var diag: []const u8 = "";
     const s: Scope = .{ .unsupported_contexts = &.{"secrets"}, .diag = &diag };
     try std.testing.expectError(error.Unsupported, evaluate(a.allocator(), "secrets.TOKEN", s));
-    try std.testing.expectEqualStrings("the 'secrets' context is not supported yet", diag);
+    try std.testing.expectEqualStrings("the 'secrets' context is not available here", diag);
     try std.testing.expectError(error.Unsupported, evaluate(a.allocator(), "format('{0}', SECRETS['x'])", s));
 }
 

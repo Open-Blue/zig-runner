@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: 'A lone carriage return ends a line of a step''s output, as in GitHub''s runner, so a workflow command after one is carried out.'
+time: 2026-12-31T10:10:03.000000-05:00
+custom:
+    PR: "1059"

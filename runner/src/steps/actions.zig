@@ -97,12 +97,14 @@ pub fn runAction(
     const saved_github = ev.github;
     const saved_failed = ev.job_failed;
     const saved_status = ev.status_failed;
+    const saved_in_action = ev.in_action;
     defer {
         ev.steps = saved_steps;
         ev.inputs = saved_inputs;
         ev.github = saved_github;
         ev.job_failed = saved_failed;
         ev.status_failed = saved_status;
+        ev.in_action = saved_in_action;
     }
     try x.enterAction(act, inputs);
 
@@ -134,6 +136,7 @@ pub fn loadUses(x: *Exec, num: u32, u: job_mod.Uses, nested: bool) !LoadResult {
 pub fn enterAction(x: *Exec, act: Loaded, inputs: []const expr.Value.Entry) !void {
     const ev = x.ev;
     ev.steps = .empty;
+    ev.in_action = true;
     ev.inputs = .{ .object = inputs };
     ev.github = try withEntries(x.arena, ev.github, &.{
         .{ .key = "action_path", .value = .{ .string = act.path } },
@@ -540,7 +543,8 @@ pub fn loadFor(x: *Exec, num: u32, u: job_mod.Uses) !LoadResult {
     return lr;
 }
 
-/// Inputs: the step's `with:` values, else the defaults, evaluated where the `uses:` step is.
+/// Inputs: the step's `with:` values, evaluated where the `uses:` step is, else the
+/// action's defaults.
 /// `warn`: log GitHub's warning about undeclared inputs (once, for the step itself).
 pub fn resolveInputs(
     x: *Exec,
@@ -552,6 +556,7 @@ pub fn resolveInputs(
 ) !union(enum) { ok: []const expr.Value.Entry, failed: ActionOut } {
     const arena = x.arena;
     const ev = x.ev;
+    const defaults = try ev.actionScope(caller);
     var inputs: std.ArrayList(expr.Value.Entry) = .empty;
     for (act.meta.inputs) |def| {
         var val: []const u8 = "";
@@ -565,7 +570,7 @@ pub fn resolveInputs(
             };
         } else if (def.default) |d| {
             ev.diag = "";
-            val = expr.interpolate(arena, d, caller) catch return .{
+            val = expr.interpolate(arena, d, defaults) catch return .{
                 .failed = try x.actionFailed(num, "could not evaluate the default of " ++
                     "input '{s}': {s}", .{ def.name, ev.diag }),
             };
@@ -619,7 +624,7 @@ pub fn runPre(x: *Exec, num: u32, step: job_mod.Step) !void {
     const step_env = ev.renderEnv(step.env, sc0) catch return;
     const sc1 = try ev.scope(step_env);
     const cond = pre_if orelse "always()";
-    const go = expr.evalCondition(x.arena, cond, sc1) catch {
+    const go = expr.evalCondition(x.arena, cond, try ev.actionScope(sc1)) catch {
         // GitHub fails a step whose condition cannot be evaluated, the pre step too, and so the
         // job (`StepsRunner.cs` ~237-242).
         const ls = x.next_log_step;
@@ -804,6 +809,7 @@ fn runNestedPres(
     const saved_github = ev.github;
     const saved_failed = ev.job_failed;
     const saved_status = ev.status_failed;
+    const saved_in_action = ev.in_action;
     const saved_path = x.nested_path;
     defer {
         ev.steps = saved_steps;
@@ -811,6 +817,7 @@ fn runNestedPres(
         ev.github = saved_github;
         ev.job_failed = saved_failed;
         ev.status_failed = saved_status;
+        ev.in_action = saved_in_action;
         x.nested_path = saved_path;
     }
     try x.enterAction(comp.act, inputs);
@@ -917,7 +924,7 @@ pub fn runPosts(x: *Exec) !void {
         i -= 1;
         const p = x.posts.items[i];
         x.ev.diag = "";
-        const sc = try x.ev.scope(&.{});
+        const sc = try x.ev.actionScope(try x.ev.scope(&.{}));
         if (!(expr.evalCondition(x.arena, p.condition, sc) catch true)) continue;
         // A step of its own, "Post Run x@v1", logged under the next log step.
         const ls = x.next_log_step;
@@ -1575,6 +1582,89 @@ test "nested pres: pre-if, no pre for local actions, composites in composites, a
     try std.testing.expectEqual(Outcome.failure, res.extra[0].outcome);
     try std.testing.expectEqual(Outcome.skipped, res.steps[0].outcome);
     try std.testing.expect(std.mem.indexOf(u8, ran.text, "##[error]Process completed with exit code 1.") != null);
+}
+
+test "an action's own file reads the contexts its forge gives it; with: reads the job's" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const comp = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      ";
+    const docker = try std.fmt.allocPrint(arena, "runs:\n  using: docker\n  image: docker://{s}\n  ", .{
+        @import("../steps/js.zig").runtimes.get(.node).image,
+    });
+    const js = "runs:\n  using: node24\n  main: m.js\n  pre: p.js\n  ";
+    const Case = struct { yml: []const u8, why: []const u8 };
+    const refused = [_]Case{
+        .{ .yml = comp ++ "run: echo ${{ secrets.DEPLOY }}", .why = "the 'secrets' context" },
+        .{ .yml = comp ++ "run: echo ${{ toJSON(vars) }}", .why = "the 'vars' context" },
+        .{ .yml = comp ++ "run: echo ${{ toJSON(needs) }}", .why = "the 'needs' context" },
+        .{ .yml = comp ++ "run: echo\n      env:\n        A: ${{ secrets.DEPLOY }}", .why = "evaluate env 'A'" },
+        .{ .yml = comp ++ "run: echo\n      if: secrets.DEPLOY != ''", .why = "evaluate the condition" },
+        .{ .yml = "inputs:\n  d:\n    default: ${{ secrets.DEPLOY }}\n" ++ comp ++ "run: echo", .why = "the default of input 'd'" },
+        .{ .yml = "inputs:\n  d:\n    default: ${{ secrets.DEPLOY }}\n" ++ js, .why = "the default of input 'd'" },
+        .{ .yml = try std.mem.concat(arena, u8, &.{ docker, "args:\n    - ${{ secrets.DEPLOY }}" }), .why = "evaluate the args" },
+        .{ .yml = try std.mem.concat(arena, u8, &.{ docker, "env:\n    A: ${{ secrets.DEPLOY }}" }), .why = "evaluate env 'A'" },
+        .{ .yml = js ++ "pre-if: secrets.DEPLOY != ''", .why = "evaluate the pre-if" },
+    };
+    for (refused) |c| {
+        errdefer std.debug.print("{s}\n", .{c.yml});
+        const ran = try runWithSecret(arena, .github, c.yml);
+        errdefer std.debug.print("{s}\n", .{ran.text});
+        try std.testing.expect(!ran.succeeded);
+        try std.testing.expect(std.mem.indexOf(u8, ran.text, c.why) != null);
+        try std.testing.expect(std.mem.indexOf(u8, ran.scripts, "deploy-key-123") == null);
+    }
+    const shows = "inputs:\n  given:\n  d:\n    default: <${{ secrets.DEPLOY }}>\n" ++ comp ++
+        "run: echo '${{ inputs.given }}' '${{ inputs.d }}' '[${{ secrets.DEPLOY }}]' '${{ vars.V }}'";
+    for ([_]job_mod.Forge{ .gitea, .forgejo }) |forge| {
+        const ran = try runWithSecret(arena, forge, shows);
+        errdefer std.debug.print("{s}\n{s}\n", .{ ran.text, ran.scripts });
+        try std.testing.expect(ran.succeeded);
+        try std.testing.expect(std.mem.indexOf(u8, ran.text, "'<>' '[]' 'v1'") != null);
+    }
+    // What the workflow hands over reaches the action, and the job's own steps after it still see
+    // the job's contexts.
+    const ran = try runWithSecret(arena, .github, "inputs:\n  given:\n" ++ comp ++ "run: echo given=${{ inputs.given }}");
+    errdefer std.debug.print("{s}\n{s}\n", .{ ran.text, ran.scripts });
+    try std.testing.expect(ran.succeeded);
+    try std.testing.expect(std.mem.indexOf(u8, ran.scripts, "given=deploy-key-123") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.scripts, "after=deploy-key-123") != null);
+}
+
+/// Runs `yml` as an action given a secret by its `with:`, then a step that reads the secret itself.
+fn runWithSecret(arena: Allocator, forge: job_mod.Forge, yml: []const u8) !struct {
+    succeeded: bool,
+    text: []const u8,
+    scripts: []const u8,
+} {
+    var after = testStep("");
+    after.action.script.script = .{ .expr = "format('echo after={0}', secrets.DEPLOY)" };
+    const steps = [_]job_mod.Step{
+        usesStep("act", "o", "act", "v1", &.{.{ .name = "given", .value = .{ .expr = "secrets.DEPLOY" } }}),
+        after,
+    };
+    var job = testJob(&steps);
+    job.github.forge = forge;
+    job.secret_vars = &.{.{ .name = "DEPLOY", .value = "deploy-key-123" }};
+    job.context_data = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"vars":{"t":2,"d":[{"k":"V","v":"v1"}]}}
+    , .{});
+    var fake: FakeExec = .{
+        .arena = arena,
+        .answers = &.{ .{}, .{}, .{}, .{} },
+        .repos = &.{.{
+            .url = "https://github.com/o/act.git",
+            .files = &.{ .{ "action.yml", yml }, .{ "m.js", "" }, .{ "p.js", "" } },
+        }},
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ran = try runFaked(arena, &tmp, &fake, .{}, job);
+    return .{
+        .succeeded = ran.res.succeeded,
+        .text = ran.text,
+        .scripts = try std.mem.join(arena, "\n", fake.scripts.items),
+    };
 }
 
 test "a pre-if that cannot be evaluated fails the pre and the job, at the top or nested" {
