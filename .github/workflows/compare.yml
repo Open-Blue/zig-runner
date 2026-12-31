@@ -91,6 +91,47 @@ jobs:
       - name: Against the versions GitHub's image has
         run: .github/scripts/compare/image-tools.sh
 
+  vendored:
+    name: Vendored code and tables
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Against the newest zstd and zlib-ng
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/ci/retry.sh 75 .github/scripts/compare/vendored-releases.sh
+
+      - name: The Unicode tables against their generator
+        if: ${{ !cancelled() }}
+        run: python3 .github/tools/gen_unicode_tables.py | diff - runner/src/unicode_tables.zig
+
+  benchmarks:
+    name: Benchmarks build and run
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Zig
+        run: .github/scripts/setup/install-zig.sh
+
+      - name: hotbench
+        run: .github/tools/hotbench.sh 1 1 main=
+
+      - name: netbench
+        if: ${{ !cancelled() }}
+        run: .github/tools/netbench.sh 1 1 main=
+
   speed:
     name: Speed
     runs-on: ubuntu-26.04
@@ -146,7 +187,7 @@ jobs:
   weekly-result:
     name: Weekly result
     if: ${{ always() && github.event_name == 'schedule' }}
-    needs: [compare, oldest-kernel, image-tools, speed, lint]
+    needs: [compare, oldest-kernel, image-tools, vendored, benchmarks, speed, lint]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
