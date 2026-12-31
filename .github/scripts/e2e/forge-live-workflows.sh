@@ -304,7 +304,7 @@ jobs:
     steps:
       - id: base
         uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with: {path: c, key: live-key-1, restore-keys: live-}
+        with: {path: c, key: live-key-1, restore-keys: live-key-}
       - run: test "${{ steps.base.outputs.cache-hit }}" != true && test ! -e c
       - run: mkdir -p c && echo poison > c/v.txt
       - uses: https://github.com/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
