@@ -3823,6 +3823,33 @@ test "build: ADD unpacks a tar by its content (plain, gzip, zstd), keeps a .wh. 
     try std.testing.expect(!std.mem.eql(u8, &copy.stages[0].steps[0].key, &add.stages[0].steps[0].key));
 }
 
+test "build: ADD of an archive whose content is not what its checksum says fails, on its line" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var held: std.ArrayList(std.Io.File) = .empty;
+    defer for (held.items) |f| f.close(std.testing.io);
+    var h = try Harness.init(arena, &tmp, &held);
+    // Both end in their checksum: the gzip one's before its length.
+    var gz = oci_layer.test_gzip;
+    gz[gz.len - 8] ^= 1;
+    var zst = oci_layer.test_zstd;
+    zst[zst.len - 1] ^= 1;
+    try plant(&tmp, "ctx", &.{ .{ "a.tgz", &gz }, .{ "a.tar.zst", &zst } });
+    for ([_][]const u8{ "a.tgz", "a.tar.zst" }) |name| {
+        errdefer std.debug.print("ADD {s}\n", .{name});
+        var rec: Recorder = .{ .arena = arena };
+        const text = try std.fmt.allocPrint(arena, "FROM alpine\nADD {s} /x/", .{name});
+        const built = try h.run(text, &rec);
+        try std.testing.expect(built == .failed);
+        try std.testing.expectEqual(@as(u32, 2), built.failed.line);
+        const said = std.mem.indexOf(u8, built.failed.why, "could not be unpacked") != null;
+        try std.testing.expect(said);
+    }
+}
+
 test "archiveKind: a tar by its first header's checksum, an empty one none, bzip2 told apart" {
     var hdr: [512]u8 = @splat(0);
     try std.testing.expect(!tarHeader(&hdr));

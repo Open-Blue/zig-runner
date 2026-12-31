@@ -118,9 +118,10 @@ pub fn apply(
         defer d.destroy();
         try applyDecompressed(gpa, io, root, &d.reader, diff_id, opts, totals);
     } else if (std.mem.startsWith(u8, magic, "\x28\xb5\x2f\xfd")) {
-        // Not its frame checksum: the blob's digest is checked before, and the diff id after.
         const d = try zstd.Decompress.create(gpa, in);
         defer d.destroy();
+        // With a diff id, that is the check, and of a blob whose digest was checked before.
+        if (diff_id.len == 0) d.verifyChecksum();
         try applyDecompressed(gpa, io, root, &d.reader, diff_id, opts, totals);
     } else if (std.mem.startsWith(u8, magic, xz_magic) or std.mem.startsWith(u8, magic, "BZh")) {
         // Never an OCI layer's; an ADDed archive's (`dockerfile.archiveKind`).

@@ -8,10 +8,10 @@
 //! `vendor/shim/stdlib.h`) and `memcpy` and its kin from the compiler's runtime. Only the
 //! decompressor is built.
 //!
-//! As the Zig decoder does, it skips the frame's checksum (the blob's digest is checked by whoever
-//! fetched it and the layer's diff id by whoever unpacks it), refuses dictionaries (a frame that
-//! names one fails: none is loaded) and refuses a window over `max_window`, libzstd's default
-//! limit.
+//! As the Zig decoder does, it skips the frame's checksum unless asked (`verifyChecksum`: a blob's
+//! digest is checked by whoever fetched it and a layer's diff id by whoever unpacks it), refuses
+//! dictionaries (a frame that names one fails: none is loaded) and refuses a window over
+//! `max_window`, libzstd's default limit.
 
 const std = @import("std");
 
@@ -86,6 +86,11 @@ pub const Decompress = struct {
     pub fn limitWindow(d: *Decompress, log: u5) void {
         std.debug.assert(log <= max_window_log);
         setParameter(d.ctx, window_log_max, log);
+    }
+
+    /// Frames that carry a checksum are held to it.
+    pub fn verifyChecksum(d: *Decompress) void {
+        setParameter(d.ctx, force_ignore_checksum, 0);
     }
 
     pub fn destroy(d: *Decompress) void {

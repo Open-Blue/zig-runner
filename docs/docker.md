@@ -51,6 +51,8 @@ Docker, `COPY --from` takes no variable: name a stage with `FROM` and copy from 
   GitHub. Other cache types are skipped with a warning.
 - **Pushing to `localhost`.** The runner sends the push, not your job. When the runner runs as root,
   it cannot reach a registry in the job's `services:`.
+- **Damaged archives.** `ADD` of a gzip or zstd archive whose checksum is wrong fails the build.
+  Docker unpacks it.
 - **Rootless runners.** Containers run as root only, so `docker run -u` with another user is
   refused.
 - **Replay.** A step that uses Docker always runs. It is never replayed from an earlier job.

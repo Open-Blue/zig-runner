@@ -1,0 +1,6 @@
+component: Docker and services
+kind: Fixed
+body: '`ADD` of a gzip or zstd archive with a wrong checksum fails the build. It could unpack damaged files, or copy the archive as it was.'
+time: 2026-12-31T16:03:00.00000-05:00
+custom:
+    PR: "1062"

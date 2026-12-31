@@ -127,8 +127,9 @@ pub const Decompress = struct {
                 z_ok, z_buf_error => {},
                 z_stream_end => d.done = true,
                 else => {
+                    // What it gave before it failed is read first (`dockerfile.archiveKind`).
                     d.err = if (s.msg) |m| std.mem.span(m) else "inflate failed";
-                    return error.ReadFailed;
+                    if (produced == 0) return error.ReadFailed;
                 },
             }
             if (produced != 0) {
