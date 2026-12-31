@@ -50,7 +50,7 @@ pub const Runs = struct {
     gate: *api_build.Builds,
 
     pub fn runner(x: *Runs) docker_api.Runner {
-        return .{ .ptr = x, .pullFn = pull, .startFn = start, .pushFn = push, .loginFn = login, .layoutFn = layout, .bindFn = bind };
+        return .{ .ptr = x, .stopping = &x.gate.stopping, .pullFn = pull, .startFn = start, .pushFn = push, .loginFn = login, .layoutFn = layout, .bindFn = bind };
     }
 
     /// `docker run -v SRC:DST`: SRC cloned from the step that asked (`caller`), once it is found to be
