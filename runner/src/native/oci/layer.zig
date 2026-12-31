@@ -18,7 +18,8 @@
 //!   builds its own /dev (`sandbox.zig`). FIFOs are made;
 //! - xattrs: only `security.capability` (a root runner) and `user.*`, never `trusted.*` or
 //!   `user.overlay.*`, which overlay reads as its own when the rootfs is a lower layer;
-//! - the unpacked size and the entry count are capped, against a decompression bomb.
+//! - the unpacked size, the entry count and what is held in memory are capped, against a
+//!   decompression bomb.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -38,6 +39,8 @@ pub const Options = struct {
     /// Caps over every layer of an image (`Totals`).
     max_bytes: u64 = 32 << 30,
     max_entries: u64 = 4_000_000,
+    /// Cap on what is held of a layer's directories until its end (`Held`).
+    max_held: u64 = 256 << 20,
     /// Inflate on a thread of its own (`applyDecompressed`); off for the tests that want one.
     pipeline: bool = true,
     /// Apply OCI's whiteouts (`.wh.` names) as an image layer's. Off for a tar that is no layer (a
@@ -57,6 +60,9 @@ pub const Error = error{
     PathEscapesRootfs,
     BadWhiteout,
     BadTarHeader,
+    PathTooLong,
+    HeadersTooLarge,
+    DirectoriesTooLarge,
     UnsupportedTarEntry,
     LayerTooLarge,
     TooManyEntries,
@@ -77,6 +83,19 @@ pub threadlocal var last_fs_error: struct { op: []const u8 = "", errno: linux.E 
 fn fsFail(op: []const u8, e: linux.E) FsError {
     last_fs_error = .{ .op = op, .errno = e };
     return error.FsFailed;
+}
+
+/// `e` for a message: its name, or the limit the archive is over.
+pub fn describe(e: Error) []const u8 {
+    return switch (e) {
+        error.PathTooLong => std.fmt.comptimePrint("a path over {d} bytes", .{max_path}),
+        error.HeadersTooLarge => std.fmt.comptimePrint(
+            "over {d} MiB of long names and attributes for one entry",
+            .{TarReader.max_meta >> 20},
+        ),
+        error.DirectoriesTooLarge => "too many directories with long paths or large attributes",
+        else => @errorName(e),
+    };
 }
 
 /// Applies one layer blob (`in`, compressed or not) to the rootfs open at `root`. `diff_id` is
@@ -297,13 +316,15 @@ pub const TarReader = struct {
     pad: u64 = 0,
 
     const block = 512;
-    const max_meta = 1 << 20;
+    /// The most of headers before one entry: Docker takes 1 MiB in each of the three kinds.
+    const max_meta = 3 << 20;
 
     pub fn next(r: *TarReader) Error!?Entry {
         try r.skipBody();
         var long_name: ?[]const u8 = null;
         var long_link: ?[]const u8 = null;
         var pax: Pax = .{};
+        var meta_left: u64 = max_meta;
         while (true) {
             var hdr: [block]u8 = undefined;
             r.in.readSliceAll(&hdr) catch |e| switch (e) {
@@ -317,7 +338,8 @@ pub const TarReader = struct {
             const flag = hdr[156];
             switch (flag) {
                 'L', 'K', 'x' => {
-                    if (size > max_meta) return error.BadTarHeader;
+                    if (size > meta_left) return error.HeadersTooLarge;
+                    meta_left -= size;
                     const data = try r.scratch.alloc(u8, @intCast(size));
                     try r.readAll(data);
                     try r.discard(padding(size));
@@ -412,12 +434,13 @@ pub const TarReader = struct {
     }
 
     /// An octal field, or base-256 when its first byte has the high bit (GNU, for large values).
+    /// Never over an i64's most, so a size and its padding can be added.
     fn number(f: []const u8) Error!u64 {
         if (f.len > 0 and f[0] & 0x80 != 0) {
             if (f[0] == 0xff) return error.BadTarHeader;
             var v: u64 = f[0] & 0x7f;
             for (f[1..]) |c| {
-                if (v >> 56 != 0) return error.BadTarHeader;
+                if (v >> 55 != 0) return error.BadTarHeader;
                 v = (v << 8) | c;
             }
             return v;
@@ -466,7 +489,7 @@ const Pax = struct {
             } else if (std.mem.eql(u8, key, "linkpath")) {
                 p.linkpath = value;
             } else if (std.mem.eql(u8, key, "size")) {
-                p.size = std.fmt.parseInt(u64, value, 10) catch return error.BadTarHeader;
+                p.size = std.fmt.parseInt(u63, value, 10) catch return error.BadTarHeader;
             } else if (std.mem.eql(u8, key, "uid")) {
                 p.uid = std.fmt.parseInt(u32, value, 10) catch return error.BadTarHeader;
             } else if (std.mem.eql(u8, key, "gid")) {
@@ -499,16 +522,8 @@ fn applyTar(
 ) Error!void {
     var entry_arena: std.heap.ArenaAllocator = .init(gpa);
     defer entry_arena.deinit();
-    var layer_arena: std.heap.ArenaAllocator = .init(gpa);
-    defer layer_arena.deinit();
-    const keep = layer_arena.allocator();
-    // Every path this layer made, and its parents: an opaque directory keeps those, whichever
-    // order the archive has them in.
-    var made: std.StringHashMapUnmanaged(void) = .empty;
-    // Directories' modes, owners and times, set once the layer is in: a directory made read-only
-    // before its children are written would refuse them (rootless), and writing them moves its
-    // time.
-    var dirs: std.ArrayList(Entry) = .empty;
+    var held: Held = .{ .gpa = gpa, .strings = .init(gpa) };
+    defer held.deinit();
 
     var tr: TarReader = .{ .in = in, .scratch = entry_arena.allocator() };
     var buf: [64 * 1024]u8 = undefined;
@@ -523,13 +538,13 @@ fn applyTar(
         const name = if (slash) |s| path[s + 1 ..] else path;
 
         if (opts.whiteouts and std.mem.startsWith(u8, name, wh_prefix)) {
-            try whiteout(gpa, io, root, parent_path, name, &made);
+            try whiteout(gpa, io, root, parent_path, name, &held);
             continue;
         }
-        try markMade(keep, &made, path);
+        if (opts.whiteouts) try held.mark(path, opts);
         if (path.len == 0) {
             // The archive's own root ("./"): only its metadata.
-            if (e.kind == .directory) try dirs.append(keep, try dupeEntry(keep, e, path));
+            if (e.kind == .directory) try held.addDir(e, path, opts);
             continue;
         }
         const parent = try ensureDir(tr.scratch, root, parent_path);
@@ -541,7 +556,7 @@ fn applyTar(
                 const rc = linux.mkdirat(parent, z, 0o700);
                 if (linux.errno(rc) != .SUCCESS and linux.errno(rc) != .EXIST)
                     return fsFail("mkdir", linux.errno(rc));
-                try dirs.append(keep, try dupeEntry(keep, e, path));
+                try held.addDir(e, path, opts);
             },
             .file => {
                 const rc = linux.openat(parent, z, .{
@@ -593,10 +608,10 @@ fn applyTar(
     }
 
     // Deepest first, so a parent's time is set after its children's directories are done.
-    var i = dirs.items.len;
+    var i = held.dirs.items.len;
     while (i > 0) {
         i -= 1;
-        const d = dirs.items[i];
+        const d = held.dirs.items[i];
         _ = entry_arena.reset(.retain_capacity);
         const p = try entry_arena.allocator().dupeSentinel(u8, if (d.path.len == 0) "." else d.path, 0);
         const fd = switch (sandbox.openIn(root, p, .{
@@ -619,28 +634,75 @@ fn applyTar(
     }
 }
 
-fn dupeEntry(a: Allocator, e: Entry, path: []const u8) Allocator.Error!Entry {
-    var out = e;
-    out.path = try a.dupe(u8, path);
-    out.link = "";
-    const xs = try a.alloc(Xattr, e.xattrs.len);
-    for (e.xattrs, xs) |x, *o| o.* = .{ .name = try a.dupe(u8, x.name), .value = try a.dupe(u8, x.value) };
-    out.xattrs = xs;
-    return out;
-}
+/// What is remembered of a layer until all of it is in.
+const Held = struct {
+    gpa: Allocator,
+    strings: std.heap.ArenaAllocator,
+    /// The hash of every path this layer made, and of its parents: an opaque directory keeps
+    /// those, whichever order the archive has them in.
+    made: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Directories' modes, owners and times, set once the layer is in: a directory made read-only
+    /// before its children are written would refuse them (rootless), and writing them moves its
+    /// time.
+    dirs: std.ArrayList(Entry) = .empty,
+    dirs_bytes: u64 = 0,
 
-fn markMade(a: Allocator, made: *std.StringHashMapUnmanaged(void), path: []const u8) Allocator.Error!void {
-    var end = path.len;
-    while (true) {
-        const gop = try made.getOrPut(a, path[0..end]);
-        if (gop.found_existing) return;
-        gop.key_ptr.* = try a.dupe(u8, path[0..end]);
-        end = std.mem.lastIndexOfScalar(u8, path[0..end], '/') orelse return;
+    fn deinit(h: *Held) void {
+        h.made.deinit(h.gpa);
+        h.dirs.deinit(h.gpa);
+        h.strings.deinit();
     }
-}
+
+    fn hash(dir: []const u8, name: []const u8) u64 {
+        var w: std.hash.Wyhash = .init(0);
+        w.update(dir);
+        if (dir.len > 0) w.update("/");
+        w.update(name);
+        return w.final();
+    }
+
+    fn mark(h: *Held, path: []const u8, opts: Options) Error!void {
+        var rest = path;
+        while (true) {
+            const gop = try h.made.getOrPut(h.gpa, hash("", rest));
+            if (gop.found_existing) return;
+            if (h.made.count() > opts.max_entries) return error.TooManyEntries;
+            rest = rest[0 .. std.mem.lastIndexOfScalar(u8, rest, '/') orelse return];
+        }
+    }
+
+    fn has(h: *const Held, dir: []const u8, name: []const u8) bool {
+        return h.made.contains(hash(dir, name));
+    }
+
+    fn addDir(h: *Held, e: Entry, path: []const u8, opts: Options) Error!void {
+        const a = h.strings.allocator();
+        var xattrs: usize = 0;
+        h.dirs_bytes += @sizeOf(Entry) + path.len;
+        for (e.xattrs) |x| if (xattrAllowed(x, opts)) {
+            xattrs += 1;
+            h.dirs_bytes += @sizeOf(Xattr) + x.name.len + x.value.len;
+        };
+        if (h.dirs_bytes > opts.max_held) return error.DirectoriesTooLarge;
+        var out = e;
+        out.path = try a.dupe(u8, path);
+        out.link = "";
+        const kept = try a.alloc(Xattr, xattrs);
+        out.xattrs = kept;
+        var i: usize = 0;
+        for (e.xattrs) |x| if (xattrAllowed(x, opts)) {
+            kept[i] = .{ .name = try a.dupe(u8, x.name), .value = try a.dupe(u8, x.value) };
+            i += 1;
+        };
+        try h.dirs.append(h.gpa, out);
+    }
+};
+
+/// The longest path Linux takes, without its ending zero.
+const max_path = linux.PATH_MAX - 1;
 
 /// An archive path as a relative path with no `.` or empty components ("" for the root), or
-/// `error.PathEscapesRootfs` for any `..`.
+/// `error.PathEscapesRootfs` for any `..`. One over `max_path` is refused, as Linux would.
 pub fn clean(a: Allocator, raw: []const u8) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, raw, '/');
@@ -650,6 +712,7 @@ pub fn clean(a: Allocator, raw: []const u8) Error![]const u8 {
         if (std.mem.indexOfScalar(u8, c, 0) != null) return error.BadTarHeader;
         if (out.items.len > 0) try out.append(a, '/');
         try out.appendSlice(a, c);
+        if (out.items.len > max_path) return error.PathTooLong;
     }
     return out.items;
 }
@@ -662,7 +725,7 @@ fn whiteout(
     root: linux.fd_t,
     parent_path: []const u8,
     name: []const u8,
-    made: *const std.StringHashMapUnmanaged(void),
+    held: *const Held,
 ) Error!void {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
@@ -675,16 +738,18 @@ fn whiteout(
     defer _ = linux.close(parent);
     if (std.mem.eql(u8, name, wh_opaque)) {
         var dir: std.Io.Dir = .{ .handle = parent };
-        var names: std.ArrayList([]const u8) = .empty;
-        var it = dir.iterate();
-        while (it.next(io) catch |e| return if (e == error.Canceled) error.Canceled else fsFail("read a directory", .IO)) |child| {
-            const full = if (parent_path.len == 0)
-                child.name
-            else
-                try std.fmt.allocPrint(a, "{s}/{s}", .{ parent_path, child.name });
-            if (!made.contains(full)) try names.append(a, try a.dupe(u8, child.name));
+        // Until nothing is left to remove: a directory changed while it is read may skip names.
+        var removed = true;
+        while (removed) {
+            removed = false;
+            var it = dir.iterate();
+            while (it.next(io) catch |e| return readFail(e)) |child| {
+                if (held.has(parent_path, child.name)) continue;
+                var buf: [256]u8 = undefined;
+                try removeAt(io, parent, try nameZ(&buf, child.name));
+                removed = true;
+            }
         }
-        for (names.items) |n| try removeAt(io, parent, try a.dupeSentinel(u8, n, 0));
         return;
     }
     const target = name[wh_prefix.len..];
@@ -706,62 +771,133 @@ fn replace(io: std.Io, parent: linux.fd_t, name: [:0]const u8, dir: bool) Error!
     try removeAt(io, parent, name);
 }
 
+fn readFail(e: anyerror) (FsError || std.Io.Cancelable) {
+    return if (e == error.Canceled) error.Canceled else fsFail("read a directory", .IO);
+}
+
+fn nameZ(buf: *[256]u8, name: []const u8) FsError![:0]const u8 {
+    if (name.len >= buf.len) return fsFail("read a directory", .NAMETOOLONG);
+    @memcpy(buf[0..name.len], name);
+    buf[name.len] = 0;
+    return buf[0..name.len :0];
+}
+
 /// Removes `name` in `parent` and, for a directory, everything under it, through no symlink. A
 /// directory without write permission for its owner gets it first (a rootless runner's files).
 /// A cancel while a directory is read is returned as it is: it is no failure of the filesystem.
 pub fn removeAt(io: std.Io, parent: linux.fd_t, name: [:0]const u8) (FsError || std.Io.Cancelable)!void {
-    const rc = linux.unlinkat(parent, name, 0);
-    switch (linux.errno(rc)) {
-        .SUCCESS, .NOENT => return,
-        .ISDIR, .PERM => {},
-        else => |e| return fsFail("unlink", e),
+    var removal: Removal = .{ .io = io };
+    return removal.remove(parent, name, 0);
+}
+
+/// One `removeAt`, in bounded stack and descriptors: a directory `max_depth` down is moved up into
+/// the one being removed (`top`), and emptied from there.
+const Removal = struct {
+    io: std.Io,
+    top: linux.fd_t = -1,
+    lifted: u64 = 0,
+
+    const max_depth = 64;
+
+    fn remove(
+        m: *Removal,
+        parent: linux.fd_t,
+        name: [:0]const u8,
+        depth: u32,
+    ) (FsError || std.Io.Cancelable)!void {
+        const rc = linux.unlinkat(parent, name, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS, .NOENT => return,
+            .ISDIR, .PERM => {},
+            else => |e| return fsFail("unlink", e),
+        }
+        try unlock(parent, name);
+        if (depth == max_depth) return m.lift(parent, name);
+        const o = linux.openat(parent, name, .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        }, 0);
+        if (linux.errno(o) != .SUCCESS) return fsFail("open a directory to remove", linux.errno(o));
+        const fd: linux.fd_t = @intCast(o);
+        {
+            defer _ = linux.close(fd);
+            if (depth == 0) m.top = fd;
+            var dir: std.Io.Dir = .{ .handle = fd };
+            var it = dir.iterate();
+            var buf: [256]u8 = undefined;
+            while (it.next(m.io) catch |e| return readFail(e)) |child| {
+                try m.remove(fd, try nameZ(&buf, child.name), depth + 1);
+                // The directory changed under the iterator: start it again.
+                it = dir.iterate();
+            }
+        }
+        const r = linux.unlinkat(parent, name, linux.AT.REMOVEDIR);
+        if (linux.errno(r) != .SUCCESS) return fsFail("rmdir", linux.errno(r));
     }
-    const o = linux.openat(parent, name, .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0);
-    if (linux.errno(o) != .SUCCESS) return fsFail("open a directory to remove", linux.errno(o));
-    const fd: linux.fd_t = @intCast(o);
-    {
+
+    /// Lets the owner read, empty and move (its `..` is written) the directory `name`, never what a
+    /// symlink of that name leads to.
+    fn unlock(parent: linux.fd_t, name: [:0]const u8) FsError!void {
+        const flags: linux.O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true };
+        const fd = switch (sandbox.openIn(parent, name, flags, 0, 0)) {
+            .fd => |f| f,
+            .err => |e| return fsFail("open a directory to remove", e),
+        };
         defer _ = linux.close(fd);
-        _ = linux.fchmod(fd, 0o700);
-        var dir: std.Io.Dir = .{ .handle = fd };
-        var it = dir.iterate();
-        var name_buf: [256]u8 = undefined;
-        while (it.next(io) catch |e| return if (e == error.Canceled) error.Canceled else fsFail("read a directory", .IO)) |child| {
-            if (child.name.len >= name_buf.len) return fsFail("read a directory", .NAMETOOLONG);
-            @memcpy(name_buf[0..child.name.len], child.name);
-            name_buf[child.name.len] = 0;
-            try removeAt(io, fd, name_buf[0..child.name.len :0]);
-            // The directory changed under the iterator: start it again.
-            it = dir.iterate();
+        var buf: [32]u8 = undefined;
+        const self = std.fmt.bufPrintSentinel(&buf, "/proc/self/fd/{d}", .{fd}, 0) catch
+            return fsFail("open a directory to remove", .NAMETOOLONG);
+        _ = linux.fchmodat(linux.AT.FDCWD, self, 0o700);
+    }
+
+    fn lift(m: *Removal, parent: linux.fd_t, name: [:0]const u8) FsError!void {
+        while (true) {
+            var buf: [32]u8 = undefined;
+            const to = std.fmt.bufPrintSentinel(&buf, lifted_prefix ++ "{d}", .{m.lifted}, 0) catch
+                return fsFail("move a directory to remove", .NAMETOOLONG);
+            m.lifted += 1;
+            switch (linux.errno(linux.renameat(parent, name, m.top, to))) {
+                .SUCCESS => return,
+                .EXIST, .NOTEMPTY, .NOTDIR => {},
+                else => |e| return fsFail("move a directory to remove", e),
+            }
         }
     }
-    const r = linux.unlinkat(parent, name, linux.AT.REMOVEDIR);
-    if (linux.errno(r) != .SUCCESS) return fsFail("rmdir", linux.errno(r));
-}
+};
+
+const lifted_prefix = ".removing-";
 
 /// The directory at `path` in the rootfs, made (with its parents, mode 0755) when missing, for
 /// the `*at` calls. Symlinks on the way are followed inside the rootfs.
 fn ensureDir(a: Allocator, root: linux.fd_t, path: []const u8) Error!linux.fd_t {
-    const p = try a.dupeSentinel(u8, if (path.len == 0) "." else path, 0);
     const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .PATH = true };
-    switch (sandbox.openIn(root, p, flags, 0, 0)) {
-        .fd => |f| return f,
-        .err => |e| if (e != .NOENT or path.len == 0) return fsFail("open a directory", e),
-    }
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/');
-    const up = try ensureDir(a, root, if (slash) |s| path[0..s] else "");
-    defer _ = linux.close(up);
-    const name = try a.dupeSentinel(u8, if (slash) |s| path[s + 1 ..] else path, 0);
-    const rc = linux.mkdirat(up, name, 0o755);
-    if (linux.errno(rc) != .SUCCESS and linux.errno(rc) != .EXIST) return fsFail("mkdir", linux.errno(rc));
-    return switch (sandbox.openIn(up, name, flags, 0, 0)) {
-        .fd => |f| f,
-        .err => |e| fsFail("open a directory", e),
+    const p = try a.dupeSentinel(u8, path, 0);
+    // The deepest part that exists, `p[0..end]`, then each name after it.
+    var end = path.len;
+    var at = while (true) {
+        p[end] = 0;
+        switch (sandbox.openIn(root, if (end == 0) "." else p.ptr, flags, 0, 0)) {
+            .fd => |f| break f,
+            .err => |e| if (e != .NOENT or end == 0) return fsFail("open a directory", e),
+        }
+        end = std.mem.lastIndexOfScalar(u8, path[0..end], '/') orelse 0;
     };
+    errdefer _ = linux.close(at);
+    var names = std.mem.tokenizeScalar(u8, path[end..], '/');
+    while (names.next()) |n| {
+        const name = try a.dupeSentinel(u8, n, 0);
+        const e = linux.errno(linux.mkdirat(at, name, 0o755));
+        if (e != .SUCCESS and e != .EXIST) return fsFail("mkdir", e);
+        const next = switch (sandbox.openIn(at, name, flags, 0, 0)) {
+            .fd => |f| f,
+            .err => |err| return fsFail("open a directory", err),
+        };
+        _ = linux.close(at);
+        at = next;
+    }
+    return at;
 }
 
 /// A hard link `name` in `parent` to `target`, a path in the rootfs: opened there without
@@ -802,13 +938,18 @@ fn own(fd: linux.fd_t, e: Entry, opts: Options) FsError!void {
     if (linux.errno(rc) != .SUCCESS) return fsFail("chmod", linux.errno(rc));
 }
 
+/// Those the rootfs may have (see the file's comment) that fit Linux's limits.
+fn xattrAllowed(x: Xattr, opts: Options) bool {
+    if (x.name.len > 255 or x.value.len > 64 << 10) return false;
+    if (std.mem.eql(u8, x.name, "security.capability")) return opts.owners;
+    return std.mem.startsWith(u8, x.name, "user.") and
+        !std.mem.startsWith(u8, x.name, "user.overlay.");
+}
+
 fn setXattrs(fd: linux.fd_t, xattrs: []const Xattr, opts: Options) Error!void {
     for (xattrs) |x| {
-        const allowed = (opts.owners and std.mem.eql(u8, x.name, "security.capability")) or
-            (std.mem.startsWith(u8, x.name, "user.") and !std.mem.startsWith(u8, x.name, "user.overlay."));
-        if (!allowed) continue;
+        if (!xattrAllowed(x, opts)) continue;
         var buf: [256]u8 = undefined;
-        if (x.name.len >= buf.len) continue;
         @memcpy(buf[0..x.name.len], x.name);
         buf[x.name.len] = 0;
         // Best effort, as Docker's is for xattrs the filesystem refuses.
@@ -874,11 +1015,15 @@ pub const TestTar = struct {
         mtime: u64 = 1_700_000_000,
         /// Written as a PAX header before the entry.
         pax: []const u8 = "",
+        /// The header's size, in base-256, when it is not the body's.
+        size: ?u64 = null,
+        /// The header's type, when it is not `kind`'s.
+        flag: ?u8 = null,
     };
 
     pub fn add(t: *TestTar, s: Spec) !void {
         if (s.pax.len > 0) try t.header(.{ .path = "pax", .body = s.pax }, 'x');
-        try t.header(s, switch (s.kind) {
+        try t.header(s, s.flag orelse switch (s.kind) {
             .file => '0',
             .hard_link => '1',
             .symlink => '2',
@@ -896,6 +1041,10 @@ pub const TestTar = struct {
         _ = try std.fmt.bufPrint(h[108..115], "{o:0>7}", .{s.uid});
         _ = try std.fmt.bufPrint(h[116..123], "{o:0>7}", .{s.gid});
         _ = try std.fmt.bufPrint(h[124..135], "{o:0>11}", .{s.body.len});
+        if (s.size) |n| {
+            h[124..128].* = .{ 0x80, 0, 0, 0 };
+            std.mem.writeInt(u64, h[128..136], n, .big);
+        }
         _ = try std.fmt.bufPrint(h[136..147], "{o:0>11}", .{s.mtime});
         h[156] = flag;
         @memcpy(h[157..][0..s.link.len], s.link);
@@ -1213,4 +1362,195 @@ test "native oci layer: a cancel while a layer unpacks on two threads is a cance
     // Returns once the task has: the producer, cancelled too, did not hold it up for its 600 s.
     task.cancel(testing.io);
     try testing.expectError(error.Canceled, t.got);
+}
+
+/// Applies `bytes` with at most `limit` bytes of memory at a time.
+fn applyWithin(limit: usize, root: linux.fd_t, bytes: []const u8, opts: Options) !void {
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer _ = limited.deinit();
+    limited.requested_memory_limit = limit;
+    var r: std.Io.Reader = .fixed(bytes);
+    var totals: Totals = .{};
+    try apply(limited.allocator(), testing.io, root, &r, "", opts, &totals);
+}
+
+test "native oci layer: a size no file can have is refused" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try openRoot(testing.io, &tmp, arena);
+    defer _ = linux.close(root);
+
+    const most = std.math.maxInt(i64);
+    const pax_max = try paxRecord(arena, "size", "18446744073709551615");
+    for ([_]struct { TestTar.Spec, Error }{
+        .{ .{ .path = "g", .flag = 'g', .size = std.math.maxInt(u64) }, error.BadTarHeader },
+        .{ .{ .path = "g", .flag = 'g', .size = most + 1 }, error.BadTarHeader },
+        .{ .{ .path = "g", .flag = 'g', .size = most }, error.UnexpectedEndOfStream },
+        .{ .{ .path = "x", .flag = 'x', .size = most }, error.HeadersTooLarge },
+        .{ .{ .path = "f", .size = most + 1 }, error.BadTarHeader },
+        .{ .{ .path = "f", .size = most }, error.LayerTooLarge },
+        .{ .{ .path = "f", .pax = pax_max }, error.BadTarHeader },
+        .{ .{ .path = "d", .kind = .directory, .pax = pax_max }, error.BadTarHeader },
+        .{ .{ .path = "d", .kind = .directory, .size = most }, error.UnexpectedEndOfStream },
+    }) |c| {
+        var t: TestTar = .{ .a = arena };
+        try t.add(.{ .path = "one", .body = "x" });
+        try t.add(c[0]);
+        errdefer std.debug.print("{s}, size {?d}, pax {s}\n", .{ c[0].path, c[0].size, c[0].pax });
+        try testing.expectError(c[1], applyBytes(root, try t.finish(), ""));
+    }
+}
+
+test "native oci layer: a path as long as Linux takes is unpacked, a longer one refused" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try openRoot(testing.io, &tmp, arena);
+    defer _ = linux.close(root);
+
+    const long = try arena.dupe(u8, repeat('n', linux.PATH_MAX));
+    for (1..21) |i| long[i * 200] = '/';
+    const longest = long[0 .. long.len - 1];
+    var t: TestTar = .{ .a = arena };
+    try t.add(.{ .path = "x", .body = "in", .pax = try paxRecord(arena, "path", longest) });
+    const to_longest = try paxRecord(arena, "linkpath", longest);
+    try t.add(.{ .path = "hard", .kind = .hard_link, .pax = to_longest });
+    try applyBytes(root, try t.finish(), "");
+    try testing.expectEqualStrings("in", try readTmp(&tmp, arena, "hard"));
+
+    const deep = try arena.alloc(u8, 900 << 10);
+    for (deep, 0..) |*c, i| c.* = if (i % 2 == 0) 'a' else '/';
+    for ([_][]const u8{ long, deep }) |path| {
+        var t2: TestTar = .{ .a = arena };
+        try t2.add(.{ .path = "x", .pax = try paxRecord(arena, "path", path) });
+        const got = applyWithin(8 << 20, root, try t2.finish(), .{ .owners = false });
+        try testing.expectError(error.PathTooLong, got);
+    }
+}
+
+test "native oci layer: memory stays in proportion to the layer" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try openRoot(testing.io, &tmp, arena);
+    defer _ = linux.close(root);
+    const opts: Options = .{ .owners = false };
+
+    // Entries of a thousand directories each, none shared.
+    var t: TestTar = .{ .a = arena };
+    const deep = try arena.alloc(u8, 4001);
+    for (deep, 0..) |*c, i| c.* = if (i % 2 == 0) 'd' else '/';
+    const digits = "0123456789";
+    for (digits) |c| {
+        deep[0] = c;
+        try t.add(.{ .path = "x", .pax = try paxRecord(arena, "path", deep) });
+    }
+    try applyWithin(4 << 20, root, try t.finish(), opts);
+
+    // An opaque directory with a long path, filled through a short one by the layer below.
+    var below: TestTar = .{ .a = arena };
+    const long = try arena.dupe(u8, repeat('n', 3999));
+    for (1..20) |i| long[i * 200] = '/';
+    const at_long = try paxRecord(arena, "linkpath", long);
+    try below.add(.{ .path = "x", .kind = .directory, .pax = try paxRecord(arena, "path", long) });
+    try below.add(.{ .path = "short", .kind = .symlink, .pax = at_long });
+    for (0..2000) |i| try below.add(.{ .path = try std.fmt.allocPrint(arena, "short/{d}", .{i}) });
+    try applyBytes(root, try below.finish(), "");
+    var above: TestTar = .{ .a = arena };
+    const kept = try std.fmt.allocPrint(arena, "{s}/kept", .{long});
+    const marker = try std.fmt.allocPrint(arena, "{s}/" ++ wh_opaque, .{long});
+    try above.add(.{ .path = "x", .body = "kept", .pax = try paxRecord(arena, "path", kept) });
+    try above.add(.{ .path = "x", .pax = try paxRecord(arena, "path", marker) });
+    try applyWithin(4 << 20, root, try above.finish(), opts);
+    try testing.expectEqualStrings("kept", try readTmp(&tmp, arena, "short/kept"));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "short/1999", .{}));
+
+    // The most each long header may hold is taken, once.
+    const full = try arena.dupe(u8, repeat(0, 1 << 20));
+    full[0] = 'f';
+    const comment = try paxRecord(arena, "comment", repeat('c', (1 << 20) - 17));
+    try testing.expectEqual(full.len, comment.len);
+    var headers: TestTar = .{ .a = arena };
+    for ("LKx", [_][]const u8{ full, full, comment }) |flag, body|
+        try headers.add(.{ .path = "h", .flag = flag, .body = body });
+    try headers.add(.{ .path = "x", .body = "long headers" });
+    try applyWithin(16 << 20, root, try headers.finish(), opts);
+    try testing.expectEqualStrings("long headers", try readTmp(&tmp, arena, "f"));
+    var many: TestTar = .{ .a = arena };
+    for (0..20) |_| try many.add(.{ .path = "h", .flag = 'L', .body = full });
+    const refused = applyWithin(16 << 20, root, try many.finish(), opts);
+    try testing.expectError(error.HeadersTooLarge, refused);
+
+    // Directories' attributes, held until the layer's end: only those that will be set.
+    for ([_][]const u8{ "SCHILY.xattr.user.a", "SCHILY.xattr.trusted.a" }, 0..) |key, i| {
+        var dirs: TestTar = .{ .a = arena };
+        const pax = try paxRecord(arena, key, repeat('v', 60_000));
+        for (0..40) |_| try dirs.add(.{ .path = "attrs/", .kind = .directory, .pax = pax });
+        const small: Options = .{ .owners = false, .max_held = 1 << 20 };
+        const got = applyWithin(2 << 20, root, try dirs.finish(), small);
+        if (i == 0) try testing.expectError(error.DirectoriesTooLarge, got) else try got;
+    }
+    for (digits) |c| try removeAt(testing.io, root, &[_:0]u8{c});
+}
+
+test "native oci layer: a tree of any depth is removed on a small stack" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try openRoot(testing.io, &tmp, a.allocator());
+    defer _ = linux.close(root);
+
+    // `top/d/d/...`, with a file at each level, and a name in `top` that a directory lifted out
+    // of the depths would take.
+    try tmp.dir.createDirPath(testing.io, "top/" ++ lifted_prefix ++ "0/full");
+    var at = try tmp.dir.openDir(testing.io, "top", .{});
+    for (0..1000) |_| {
+        try at.createDir(testing.io, "d", .default_dir);
+        try at.writeFile(testing.io, .{ .sub_path = "f", .data = "" });
+        const next = try at.openDir(testing.io, "d", .{});
+        at.close(testing.io);
+        at = next;
+    }
+    at.close(testing.io);
+    const S = struct {
+        fn run(fd: linux.fd_t, out: *anyerror!void) void {
+            out.* = removeAt(testing.io, fd, "top");
+        }
+    };
+    var got: anyerror!void = error.TestUnexpectedResult;
+    const th = try std.Thread.spawn(.{ .stack_size = 2 << 20 }, S.run, .{ root, &got });
+    th.join();
+    try got;
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "top", .{}));
+}
+
+test "native oci layer: a directory without any permission is removed, at the top and deep down" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try openRoot(testing.io, &tmp, arena);
+    defer _ = linux.close(root);
+    for ([_]usize{ 0, Removal.max_depth - 1, Removal.max_depth }) |depth| {
+        const path = try arena.allocSentinel(u8, 3 + 2 * depth, 0);
+        @memset(path, 'd');
+        for (0..depth) |i| path[3 + 2 * i] = '/';
+        try tmp.dir.createDirPath(testing.io, path);
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = try std.fmt.allocPrint(arena, "{s}/f", .{path}),
+            .data = "",
+        });
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.fchmodat(tmp.dir.handle, path, 0)));
+        try removeAt(testing.io, root, "ddd");
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "ddd", .{}));
+    }
 }

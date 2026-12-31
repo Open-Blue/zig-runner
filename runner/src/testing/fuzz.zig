@@ -408,6 +408,7 @@ test "fuzz: OCI layer" {
         try layer.TestTar.paxRecord(arena, "SCHILY.xattr.user.k", "v"),
         try layer.TestTar.paxRecord(arena, "SCHILY.xattr.trusted.overlay.opaque", "y"),
     });
+    const pax_max = try layer.TestTar.paxRecord(arena, "size", "18446744073709551615");
     const archives = [_][]const layer.TestTar.Spec{
         &.{
             .{ .path = "./", .kind = .directory, .mode = 0o755 },
@@ -442,9 +443,14 @@ test "fuzz: OCI layer" {
         },
         &.{.{ .path = "a/../../outside/host", .body = "refused" }},
         &.{.{ .path = "link", .kind = .hard_link, .link = "../outside/host" }},
+        // Sizes no file can have.
+        &.{.{ .path = "g", .flag = 'g', .size = std.math.maxInt(u64) }},
+        &.{.{ .path = "f", .size = std.math.maxInt(i64) }},
+        &.{.{ .path = "d", .kind = .directory, .pax = pax_max }},
     };
     var corpus: std.ArrayList([]const u8) = .empty;
-    const raw: [8]u8 = @splat(0); // `structured` false: the bytes are the blob
+    // With its length the 8 bytes of a bool, and no true one: the bytes are the blob.
+    const raw: [4]u8 = @splat(0);
     for (archives) |specs| {
         var t: layer.TestTar = .{ .a = arena };
         for (specs) |s| try t.add(s);
@@ -546,6 +552,7 @@ fn expectClean(arena: std.mem.Allocator, raw: []const u8) !void {
             return error.TestUnexpectedResult;
         },
         error.BadTarHeader => return std.testing.expect(std.mem.indexOfScalar(u8, raw, 0) != null),
+        error.PathTooLong => return std.testing.expect(raw.len >= linux.PATH_MAX),
         else => return e,
     };
     if (p.len == 0) return;
@@ -567,14 +574,21 @@ fn tarFrom(arena: std.mem.Allocator, smith: *Smith) ![]const u8 {
         const flags = "0123456 7xgLK\x00A";
         h[156] = flags[smith.index(flags.len)];
         var body_buf: [2048]u8 = undefined;
-        const body = take(smith, &body_buf);
+        var body = take(smith, &body_buf);
+        if (h[156] == 'x' and smith.value(bool)) {
+            const size = try std.fmt.allocPrint(arena, "{d}", .{smith.value(u64)});
+            body = try layer.TestTar.paxRecord(arena, "size", size);
+        }
         octal(h[100..107], smith.value(u32));
         octal(h[108..115], smith.value(u16));
         octal(h[116..123], smith.value(u16));
-        if (smith.value(bool)) {
-            smith.bytes(h[124..136]); // base-256, or not a number at all
-        } else {
-            octal(h[124..135], body.len);
+        switch (smith.value(enum { octal, base256, bytes })) {
+            .octal => octal(h[124..135], body.len),
+            .base256 => {
+                h[124] = 0x80;
+                std.mem.writeInt(u64, h[128..136], smith.value(u64), .big);
+            },
+            .bytes => smith.bytes(h[124..136]),
         }
         octal(h[136..147], smith.value(u32));
         _ = smith.slice(h[157..257]);
