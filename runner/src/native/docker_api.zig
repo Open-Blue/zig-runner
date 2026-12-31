@@ -2184,7 +2184,7 @@ fn killContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     const text = (try queryParam(a, query, "signal")) orelse "";
     const sig = signalOf(text) orelse return failure(a, 501, try std.fmt.allocPrint(a, "not supported by " ++
         "zig-runner yet: the signal {s} (docker kill -s); KILL, TERM and INT are", .{try cleanText(a, text, 32)}));
-    t.signal(c, sig) catch return failure(a, 409, try std.fmt.allocPrint(a, "Cannot kill container: {s}: " ++
+    _ = t.signal(c, sig, null) catch return failure(a, 409, try std.fmt.allocPrint(a, "Cannot kill container: {s}: " ++
         "container {s} is not running", .{ try cleanText(a, name, 200), &c.id }));
     return empty_answer;
 }
@@ -2231,16 +2231,17 @@ fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     };
     const w = try t.watch();
     defer t.unwatch(w);
-    t.signal(c, if (secs == 0) .KILL else sig) catch return empty_answer;
+    // This start's end is waited for: another client may start it again at once.
+    const start = t.signal(c, if (secs == 0) .KILL else sig, null) catch return empty_answer;
     defer t.stopped(c);
     // -1 waits for as long as it takes, as Docker's does.
     const deadline: ?u64 = if (secs < 0) null else nowMs() + @abs(secs) * 1000;
     var killed = secs == 0;
-    while (t.isRunning(c)) {
+    while (t.startRuns(c, start)) {
         const left: i32 = if (killed or deadline == null) -1 else std.math.lossyCast(i32, deadline.? -| nowMs());
         if (!killed and left == 0) {
             // Not running any more is what the wait is for: the loop sees it.
-            t.signal(c, .KILL) catch |err| switch (err) {
+            _ = t.signal(c, .KILL, start) catch |err| switch (err) {
                 error.NotRunning => {},
             };
             killed = true;
@@ -7277,6 +7278,43 @@ fn eventWords(a: Allocator, body: []const u8) ![]const u8 {
         try out.append(a, '\n');
     }
     return out.items;
+}
+
+/// A container that another client starts again as soon as its first signal ended it. Called under
+/// the table's lock, so nothing sees it between the two.
+const Restarted = struct {
+    var c: *docker_containers.Container = undefined;
+    var killed = false;
+
+    fn signal(_: *anyopaque, sig: linux.SIG) bool {
+        if (sig == .KILL) {
+            killed = true;
+            c.state = .exited;
+        } else c.start += 1;
+        return true;
+    }
+};
+
+test "docker api: a stop ends with the run it stopped, and does not kill the one started after it" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    defer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const made = try createWith(f.path, a, "?name=web", "{\"Image\":\"x:1\"}");
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const t = &f.server.containers;
+    const c = try t.find("web");
+    defer t.release(c);
+    Restarted.c = c;
+    try t.beginStart(c);
+    t.started(c, .{ .ptr = &no_process, .signalFn = Restarted.signal }, null, wallMs());
+    const answer = call(f.path, a, "POST", "/containers/web/stop?t=1");
+    t.finish(c, 0, "", wallMs());
+    t.runEnded();
+    try testing.expectEqual(@as(u16, 204), (try answer).status);
+    try testing.expect(!Restarted.killed);
 }
 
 test "docker api: a container that runs again: its state, its events, its logs since its last end, and each way to stop it" {

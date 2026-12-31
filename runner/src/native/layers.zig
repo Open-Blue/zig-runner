@@ -84,7 +84,11 @@ pub const Store = struct {
         }
         // Kind `fetch`: a tree with an empty record, never replayed as a step's (the store has no
         // `build` kind yet).
-        const layer = try s.store.publish(arena, io, k, .fetch, built, .{ .log = "", .fc = "" });
+        // Synced before it is seen: another job building the same can neither take a layer left
+        // pending nor go on without it, as a step's does.
+        var store = s.store;
+        store.defer_sync = false;
+        const layer = try store.publish(arena, io, k, .fetch, built, .{ .log = "", .fc = "" });
         try s.held.append(arena, layer.lock);
         return layer.fs;
     }

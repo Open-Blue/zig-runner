@@ -3328,11 +3328,20 @@ const Recorder = struct {
     arena: Allocator,
     runs: std.ArrayList([]const u8) = .empty,
     lowers_seen: usize = 0,
+    /// Another job's build, made whole while this one's first RUN runs.
+    rival: ?*Rival = null,
+
+    const Rival = struct { h: *Harness, text: []const u8, rec: *Recorder, built: ?Built = null };
+
     fn runner(r: *Recorder) Runner {
         return .{ .ptr = r, .runFn = run };
     }
     fn run(ptr: *anyopaque, lowers: []const []const u8, upper: []const u8, op: @FieldType(Step.Op, "run")) anyerror!i32 {
         const r: *Recorder = @ptrCast(@alignCast(ptr));
+        if (r.rival) |v| {
+            r.rival = null;
+            v.built = try v.h.run(v.text, v.rec);
+        }
         const text = op.argv[op.argv.len - 1];
         try r.runs.append(r.arena, text);
         r.lowers_seen = lowers.len;
@@ -3494,6 +3503,43 @@ test "build: COPY into its layer, RUN through the runner, and a second build tak
     const failed = (try h.run("FROM alpine\nRUN exit 3", &bad_rec)).failed;
     try std.testing.expectEqual(@as(i32, 3), failed.code);
     try std.testing.expect(failed.what == .run);
+}
+
+test "build: two jobs building one Dockerfile at once both end with the stored layers" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const LayerStore = @import("Store.zig");
+    if (LayerStore.epochOf(io, ".") == null) return error.SkipZigTest;
+    var held: [2]std.ArrayList(std.Io.File) = @splat(.empty);
+    defer for (held) |l| for (l.items) |f| f.close(io);
+    var jobs: [2]Harness = undefined;
+    // As a job has its store (`Backend.init`).
+    for (&jobs, &held) |*h, *l| {
+        h.* = try Harness.init(arena, &tmp, l);
+        const s = &h.store.store;
+        s.defer_sync = true;
+        s.sync_log = LayerStore.newSyncLog(arena).?;
+        s.sync_fd = LayerStore.syncCursor(arena, io, s.root, s.sync_log, 0).?;
+    }
+    defer for (jobs) |h| {
+        _ = linux.close(h.store.store.sync_fd.?);
+    };
+    try plant(&tmp, "ctx", &.{.{ "f", "f" }});
+    const text = "FROM alpine\nCOPY f /f\nRUN one\nRUN two";
+    var second: Recorder = .{ .arena = arena };
+    var rival: Recorder.Rival = .{ .h = &jobs[1], .text = text, .rec = &second };
+    var first: Recorder = .{ .arena = arena, .rival = &rival };
+    const built = (try jobs[0].run(text, &first)).ok;
+    const other = rival.built.?.ok;
+    try std.testing.expectEqual(@as(usize, 4), built.lowers.len);
+    for (built.lowers, other.lowers) |x, y| try std.testing.expectEqualStrings(x, y);
+    // Both ran the RUN they were in at once; the one after it was stored by then.
+    try std.testing.expectEqual(@as(usize, 1), first.runs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), second.runs.items.len);
 }
 
 test "build: where a COPY puts things: into a directory that is there, through a link, by pattern" {
