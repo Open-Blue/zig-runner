@@ -7,6 +7,7 @@ const jitconfig = @import("github/jitconfig.zig");
 const timefmt = @import("timefmt.zig");
 const auth = @import("github/auth.zig");
 const broker = @import("github/broker.zig");
+const results = @import("github/results.zig");
 const registration = @import("github/registration.zig");
 const job_steps = @import("steps.zig");
 const sink = @import("sink.zig");
@@ -404,10 +405,22 @@ pub fn serve(slot: Runner) !Exit {
     var claimed: ?registration.Claimed = null;
     defer if (claimed) |*h| h.release(c.io);
     if (c.cfg.github_registrations and c.jit == null) {
-        claimed = claimOrRegister(c, registered_arena.allocator()) catch |e| {
-            // Said before the slot ends, which may be long before the pool does.
-            c.err.flush() catch |fe| std.log.debug("registration: flush: {t}", .{fe});
-            return registrationExit(e);
+        var tries: u32 = 0;
+        claimed = while (true) {
+            var again_ms: ?i64 = null;
+            break claimOrRegister(c, registered_arena.allocator(), &again_ms) catch |e| {
+                // Said before the slot ends, which may be long before the pool does.
+                defer c.err.flush() catch |fe| std.log.debug("registration: flush: {t}", .{fe});
+                const asked_ms = again_ms orelse return registrationExit(e);
+                tries += 1;
+                const wait_ms = @max(asked_ms, @as(i64, backoffSecs(tries)) * std.time.ms_per_s);
+                try logfmt.line(c.err, .warn, "runner_retry", "wait_s={d} failures={d}", .{ @divTrunc(wait_ms, std.time.ms_per_s), tries });
+                c.err.flush() catch |fe| std.log.debug("registration: flush: {t}", .{fe});
+                try sleepOrStop(c.io, std.math.lossyCast(u32, wait_ms));
+                if (stopRequested()) return .done;
+                _ = registered_arena.reset(.retain_capacity);
+                continue;
+            };
         };
         c.registered = claimed.?.jit;
     }
@@ -2018,8 +2031,9 @@ const EndingTask = struct {
 };
 
 /// The slot's runner (#899): a saved one no other slot holds, else one registered now from
-/// `RUNNER_GITHUB_REGISTRATION_TOKEN` and saved. Both are said, with where they are kept.
-fn claimOrRegister(c: Runner, arena: Allocator) !registration.Claimed {
+/// `RUNNER_GITHUB_REGISTRATION_TOKEN` and saved. Both are said, with where they are kept. When GitHub
+/// may take the registration later, `again_ms` is set to the least wait before asking it again.
+fn claimOrRegister(c: Runner, arena: Allocator, again_ms: *?i64) !registration.Claimed {
     const dir = try std.fs.path.join(arena, &.{
         try c.cfg.stateDir(arena, c.environ),
         try std.fmt.allocPrint(arena, "github-registrations-{s}", .{c.cfg.name_prefix}),
@@ -2047,7 +2061,11 @@ fn claimOrRegister(c: Runner, arena: Allocator) !registration.Claimed {
     };
     var refusal: jitconfig.Refusal = .{};
     const jit = registration.register(arena, c.io, c.cfg, token, name, key, &refusal) catch |e| {
+        if (e == error.Canceled) return e;
         try sayRefused(c, e, refusal);
+        if (e == error.RateLimited) {
+            again_ms.* = refusal.limit_ms;
+        } else if (if (e == error.RegistrationRefused) results.transientStatus(refusal.status) else results.neverSent(e)) again_ms.* = 0;
         return e;
     };
     const saved = registration.save(arena, c.io, dir, jit) catch |e| {
@@ -2129,9 +2147,7 @@ pub fn cycle(c: Runner) !Cycle {
         const settings = broker.parseSettings(c.arena, jit.files) catch |e|
             return fail(c, "runner settings", e);
         token = mintTokenRetrying(c, creds, &status) catch |e| {
-            // A 4xx is GitHub's word on the runner; a 5xx, its bad moment, retried as any failure.
-            if (c.registered != null and e == error.TokenRejected and status.class() == .client_error)
-                return registrationGone(c, jit, status);
+            if (c.registered != null and e == error.ClientUnknown) return registrationGone(c, jit, status);
             return failHttp(c, "oauth token", e, status);
         };
         token_at = std.Io.Clock.awake.now(c.io).toSeconds();
@@ -4086,12 +4102,16 @@ test "a slot registers its runner once from a registration token, keeps it, neve
     t.cfg.log_spool_dir = "";
     stop_signals.store(0, .release);
 
-    // Registered and kept; the fake's OAuth endpoint is not there (404), as a removed runner's is
-    // refused: the slot says so and stops, and nothing is removed, here or on GitHub.
+    // Registered and kept, once GitHub is up. Its OAuth endpoint does not know the runner, as a
+    // removed one: the slot says so and stops, and nothing is removed, here or on GitHub.
+    server.registration_down = 1;
+    server.oauth_status = "400 Bad Request";
+    server.oauth_body = "{\"error\":\"invalid_client\"}";
     try std.testing.expectEqual(Exit.github, try serve(c));
     try std.testing.expectEqual(@as(u32, 1), server.scale.get("registered"));
     try std.testing.expectEqual(@as(u32, 0), server.runner_deletes.load(.acquire));
     const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "kind=runner_retry wait_s=5 failures=1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "registered runner 'r-") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "from the registration token, kept in ") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "kind=github_registration_gone runner=r-") != null);
@@ -4110,6 +4130,25 @@ test "a slot registers its runner once from a registration token, keeps it, neve
     try std.testing.expectEqual(@as(u32, 1), server.scale.get("registered"));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "registered before, kept in ") != null);
     try std.testing.expectEqual(@as(u32, 0), server.runner_deletes.load(.acquire));
+
+    // Any other refusal says nothing of the runner: it is tried again, never called removed.
+    var claimed = (try registration.claim(arena, io, try tmp.dir.realPathFileAlloc(io, "github-registrations-r", arena))).?;
+    defer claimed.release(io);
+    var rc = c;
+    rc.registered = claimed.jit;
+    for ([_][2][]const u8{
+        .{ "429 Too Many Requests", "" },
+        .{ "408 Request Timeout", "" },
+        .{ "404 Not Found", "<html>a proxy's page</html>" },
+        .{ "400 Bad Request", "{\"error\":\"invalid_request\",\"error_description\":\"Current server time is 12:00\"}" },
+    }) |answer| {
+        server.oauth_status = answer[0];
+        server.oauth_body = answer[1];
+        out.clearRetainingCapacity();
+        const r = try cycle(rc);
+        try std.testing.expect(r == .failed and r.failed.retry);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "github_registration_gone") == null);
+    }
 }
 
 test "a slot with no runner kept and no registration token stops, saying what to set" {
