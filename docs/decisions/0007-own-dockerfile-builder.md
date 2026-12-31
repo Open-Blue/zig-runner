@@ -25,4 +25,4 @@ or made in a sandbox. Docker actions, `docker build` and buildx all go through i
 - Keys differ from BuildKit's on purpose. A `COPY --from` a stage is keyed by that stage's key, so
   a layer already in the store is used without building the stage it copies from.
 - `.github/scripts/compare/dockerfile-diff.sh` compares results with BuildKit's. A new instruction
-  or flag needs a case in `runner/tools/dockerfile_oracle`.
+  or flag needs a case in `.github/tools/dockerfile_oracle`.

@@ -1,6 +1,6 @@
 //! The HTTP client's throughput through its C ABI, as the runner drives it (`call.rs`), over TLS to a
 //! loopback server: for comparing builds of the library (its opt-level, its allocator;
-//! docs/decisions/0025-one-baseline-build.md). `runner/tools/netbench.sh` builds the variants and
+//! docs/decisions/0025-one-baseline-build.md). `.github/tools/netbench.sh` builds the variants and
 //! runs them in turn, against one server process built the release's way, so only the client's
 //! build differs.
 //!

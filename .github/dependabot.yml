@@ -32,13 +32,13 @@ updates:
 
   - package-ecosystem: gomod
     directories:
-      - /runner/tools/exprdiff
-      - /runner/tools/gitea-jobdiff
-      - /runner/tools/hashfilesdiff
-      - /runner/tools/hpackdiff
-      - /runner/tools/regexdiff
-      - /runner/tools/rsadiff
-      - /runner/tools/yamldiff
+      - /.github/tools/exprdiff
+      - /.github/tools/gitea-jobdiff
+      - /.github/tools/hashfilesdiff
+      - /.github/tools/hpackdiff
+      - /.github/tools/regexdiff
+      - /.github/tools/rsadiff
+      - /.github/tools/yamldiff
     schedule:
       interval: weekly
     groups:

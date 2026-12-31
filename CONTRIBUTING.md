@@ -182,7 +182,7 @@ in `setUpSandboxOptions`, which makes it part of the step's key. `--ulimit` is r
 **A Dockerfile instruction or flag.** In
 [native/dockerfile.zig](runner/src/native/dockerfile.zig), `parse` reads the file, `plan` works out
 each instruction and its key, and `build` makes the layers. What a flag changes belongs in the key.
-Add a Dockerfile to `runner/tools/dockerfile_oracle/`, which
+Add a Dockerfile to `.github/tools/dockerfile_oracle/`, which
 `.github/scripts/compare/dockerfile-diff.sh` builds with BuildKit too and compares. `COPY --exclude`
 is refused today.
 
@@ -231,7 +231,7 @@ to docs or comments alone skips the heavy jobs.
 
 | Check | Usual fix |
 |---|---|
-| Format check | `zig fmt build.zig build.zig.zon src tools`, in `runner/` |
+| Format check | `zig fmt build.zig build.zig.zon src ../.github/tools`, in `runner/` |
 | ZLint (suppressed-errors) | Handle the error. If ignoring it is right, run `.github/scripts/lint/zlint.sh suppressed-errors --update` and say why in the pull request |
 | Unsafe constructs ratchet | Avoid the new cast, or run `.github/scripts/lint/unsafe-ratchet.sh --update` and say why |
 | "N tests passed, fewer than expected" | Find the tests that are gone or now skip. If that is meant, lower `ZIG_TEST_MIN_PASSED` where the message's job sets it, and say why |

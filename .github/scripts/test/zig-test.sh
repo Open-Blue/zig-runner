@@ -40,7 +40,7 @@ fi
 export ZIG_RUNNER_TEST_EXE="$scratch/runner"
 ZIG_RUNNER_TEST_ZIG=$(dirname "$(realpath "$(command -v zig)")")
 export ZIG_RUNNER_TEST_ZIG
-zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards" &
+zig build-exe ../.github/tools/test_shards.zig -femit-bin="$scratch/test_shards" &
 shards_exe=$!
 zig build-exe "${runner[@]}" --name runner -femit-bin="$scratch/runner" &
 runner_exe=$!

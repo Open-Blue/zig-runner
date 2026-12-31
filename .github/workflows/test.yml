@@ -158,7 +158,7 @@ jobs:
 
       - name: The hashFiles comparison tool compiles
         working-directory: runner
-        run: zig build-exe --dep runner --dep corpus -Mroot=tools/hashfilescorpus.zig -Mrunner=src/hashfiles_corpus.zig -Mcorpus=tools/corpus.zig --name hashfilescorpus -fno-emit-bin
+        run: zig build-exe --dep runner --dep corpus -Mroot=../.github/tools/hashfilescorpus.zig -Mrunner=src/hashfiles_corpus.zig -Mcorpus=../.github/tools/corpus.zig --name hashfilescorpus -fno-emit-bin
 
       - name: Every test file is compiled
         run: .github/scripts/lint/test-files.sh

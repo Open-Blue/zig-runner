@@ -7,7 +7,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 : >"$scratch/empty.zig"
 build() {
-	zig build-exe -lc -fsanitize-thread --dep mremap -Mroot=tools/tsan_mremap_check.zig \
+	zig build-exe -lc -fsanitize-thread --dep mremap -Mroot=../.github/tools/tsan_mremap_check.zig \
 		-fsanitize-thread -Mmremap="$2" -femit-bin="$scratch/$1"
 }
 build without "$scratch/empty.zig" &

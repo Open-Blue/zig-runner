@@ -4,7 +4,7 @@
 
 pub fn tests() void {
     if (@import("builtin").is_test) return;
-    // The comparison programs (runner/tools) use some of it too, on purpose.
+    // The comparison programs (.github/tools) use some of it too, on purpose.
     if (@import("root") != @import("../main.zig")) return;
     @compileError("runner/src/testing/ is for tests: the runner's own code must not use it");
 }

@@ -52,11 +52,11 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run the runner").dependOn(&run_cmd.step);
 
     // `zig build hotbench -Doptimize=ReleaseSafe -Dstrip`: the hot-path microbenchmarks
-    // (tools/hotbench.zig, tools/hotbench.sh), with the vendored C as the runner builds it.
+    // (.github/tools/hotbench.zig, .github/tools/hotbench.sh), with the vendored C as the runner builds it.
     const hotbench = b.addExecutable(.{
         .name = "hotbench",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/hotbench.zig"),
+            .root_source_file = b.path("../.github/tools/hotbench.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
     addLibzstd(hotbench.root_module);
     addLibzlibng(hotbench.root_module, target.result.cpu.arch);
     hotbench.pie = pie;
-    b.step("hotbench", "Build the hot-path microbenchmarks (tools/hotbench.zig)").dependOn(&b.addInstallArtifact(hotbench, .{}).step);
+    b.step("hotbench", "Build the hot-path microbenchmarks (.github/tools/hotbench.zig)").dependOn(&b.addInstallArtifact(hotbench, .{}).step);
 
     // `zig build test -Dtest-filter='fuzz: ' -Dfuzz-target=YAML --fuzz=100K`: one fuzz target at a
     // time from a build of them all, as the analysis workflow runs them (.github/scripts/test/zig-fuzz.sh).
@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
     tests.pie = pie;
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(hooks_note);
-    // The tests run in as many processes as the machine has cores (`tools/test_shards.zig`), which
+    // The tests run in as many processes as the machine has cores (`.github/tools/test_shards.zig`), which
     // the build system's runner, one test at a time, does not. `--fuzz` needs that runner, and so
     // `-Dllvm`, which it needs too, turns this off.
     const shard_tests = b.option(bool, "shard-tests", "Run the tests in several processes (default: unless -Dllvm)") orelse
@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
         const shards = b.addExecutable(.{
             .name = "test_shards",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("tools/test_shards.zig"),
+                .root_source_file = b.path("../.github/tools/test_shards.zig"),
                 .target = target,
             }),
         });
@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     const native_exe = b.addUpdateSourceFiles();
     native_exe.addCopyFileToSource(exe.getEmittedBin(), ".zig-cache/native-step/runner");
     run_tests.step.dependOn(&native_exe.step);
-    // Not on the sharding step, which does it itself (tools/test_shards.zig, `child_env`): a variable
+    // Not on the sharding step, which does it itself (.github/tools/test_shards.zig, `child_env`): a variable
     // set here fixes the step's whole environment at configure time, so ZIG_TEST_FULL, PG* and the
     // rest would be those of the first `zig build` after the build script last changed.
     if (!shard_tests) run_tests.setEnvironmentVariable("ZIG_RUNNER_TEST_EXE", ".zig-cache/native-step/runner");
@@ -125,7 +125,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
     // The shard runner's own tests (its leak check): they work in directories of their own.
     const shards_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tools/test_shards.zig"),
+        .root_source_file = b.path("../.github/tools/test_shards.zig"),
         .target = target,
     }), .filters = test_filters });
     const run_shards_tests = b.addRunArtifact(shards_tests);

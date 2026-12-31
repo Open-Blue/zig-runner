@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
-fixtures=runner/tools/dockerfile_oracle
+fixtures=.github/tools/dockerfile_oracle
 only=${1:-}
 work=${DOCKERFILE_ORACLE_DIR:-}
 if [[ -z $work ]]; then

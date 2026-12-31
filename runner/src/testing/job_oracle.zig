@@ -1,5 +1,5 @@
 //! The Zig half of the oracle for `gitea/job.zig`: compares the `job.Job` it builds from a task
-//! with what Gitea's own workflow model (gitea.dev/actionslib, `runner/tools/gitea-jobdiff`) reads
+//! with what Gitea's own workflow model (gitea.dev/actionslib, `.github/tools/gitea-jobdiff`) reads
 //! from the same task's payload. The unit tests run it over the committed corpus and the model's
 //! committed answers; `.github/scripts/compare/gitea-job-diff.sh` runs it over answers made fresh.
 //!

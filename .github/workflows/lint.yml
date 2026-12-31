@@ -34,7 +34,7 @@ jobs:
         id: go_cache
         env:
           PREFIX: go-${{ runner.os }}-${{ runner.arch }}
-          INPUTS: ${{ hashFiles('.github/scripts/lint/go-lint.sh', '.github/scripts/lint/actionlint.sh', 'runner/tools/*/go.mod', 'runner/tools/*/go.sum', '.github/workflows/lint.yml') }}
+          INPUTS: ${{ hashFiles('.github/scripts/lint/go-lint.sh', '.github/scripts/lint/actionlint.sh', '.github/tools/*/go.mod', '.github/tools/*/go.sum', '.github/workflows/lint.yml') }}
         run: |
           {
             echo "prefix=$PREFIX-$(go env GOVERSION)-"
@@ -86,7 +86,7 @@ jobs:
         run: .github/scripts/setup/install-zig.sh
       - name: Format check
         working-directory: runner
-        run: zig fmt --check build.zig build.zig.zon src tools
+        run: zig fmt --check build.zig build.zig.zon src ../.github/tools
 
       - name: Private by default
         run: .github/scripts/lint/needless-pub.sh

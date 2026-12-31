@@ -77,7 +77,7 @@ zig_libzlibng_args() {
 require_tests() {
 	local scratch=$1 bin=$2 names filter
 	shift 2
-	zig build-exe tools/test_shards.zig -femit-bin="$scratch/test_shards"
+	zig build-exe ../.github/tools/test_shards.zig -femit-bin="$scratch/test_shards"
 	names=$("$scratch/test_shards" --names "$bin")
 	for filter in "$@"; do
 		if ! grep -q -F -- "$filter" <<<"$names"; then

@@ -23,7 +23,7 @@
 //!   `*`, `?`, `[...]` classes (with `!`/`^`, ranges and POSIX classes), `\` escapes and `**`.
 //!
 //! The file system is whatever `Fs` answers, many paths at a time: a job's layers
-//! (`native/hash_files.zig`), or the local disk in `tools/hashfilescorpus.zig`, which compares
+//! (`native/hash_files.zig`), or the local disk in `.github/tools/hashfilescorpus.zig`, which compares
 //! this with GitHub's script (`.github/scripts/compare/hashfiles-diff.sh`).
 const std = @import("std");
 

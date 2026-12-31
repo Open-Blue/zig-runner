@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../../runner"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/real" "$scratch/random"
-zig build-exe -OReleaseSafe --dep yaml -Mroot=tools/yamlcorpus.zig -Myaml=src/yaml.zig \
+zig build-exe -OReleaseSafe --dep yaml -Mroot=../.github/tools/yamlcorpus.zig -Myaml=src/yaml.zig \
 	--name yamlcorpus -femit-bin="$scratch/yamlcorpus" &
 
 echo "== fetching the action.yml files"
@@ -21,10 +21,10 @@ fetch() {
 while read -r repo; do
 	[[ -n $repo ]] && fetch "$repo" &
 	while (($(jobs -r | wc -l) > 16)); do wait -n; done
-done <tools/yamldiff/repos.txt
+done <../.github/tools/yamldiff/repos.txt
 wait
 
-cd tools/yamldiff
+cd ../.github/tools/yamldiff
 echo "== parsing with Go"
 go run . -gen "${1:-2000}" -seed "${2:-1}" -out "$scratch/random"
 go run . "$scratch"/real/*.yml >"$scratch/real.jsonl"
