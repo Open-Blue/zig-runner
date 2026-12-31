@@ -39,9 +39,9 @@
 //!
 //! A job (`Gate.native`) is measured in a cgroup of its own, from nothing, so never beside another
 //! job. The Dagger backend's engine measured a job as the engine's growth while it ran, a different
-//! quantity, which the gate learned in a table of its own; that table and its reservation
-//! (`RUNNER_MEM_PER_JOB_MB`) went with the engine (#732), and a gate file that still holds it is
-//! read without it. The default (`Limits.native_per_job_mb`) is low: razorbill's six native runners
+//! quantity, which the gate learned in a table of its own; that table went with the
+//! engine (#732), and a gate file that still holds it is read without it.
+//! The default (`Limits.native_per_job_mb`) is low: razorbill's six native runners
 //! held e2e jobs of a few MB for 87-150 s each behind 1.5 GB reserved per job not learned yet,
 //! sized for `zig build test` on the engine. What lets it be low is the cgroup: a job that outgrows
 //! its estimate meets its `memory.high` (`nativeHighMb`) and is slowed and reclaimed there, rather

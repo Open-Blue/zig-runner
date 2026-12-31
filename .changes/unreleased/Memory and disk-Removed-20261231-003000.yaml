@@ -1,0 +1,6 @@
+component: Memory and disk
+kind: Removed
+body: 'The setting `RUNNER_MEM_PER_JOB_MB`, which already had no effect. Its flag, `--mem-per-job-mb`, is now refused as unknown. Use `RUNNER_NATIVE_MEM_PER_JOB_MB`.'
+time: 2026-12-31T00:30:00.000000-05:00
+custom:
+    PR: "1036"
