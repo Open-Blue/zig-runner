@@ -120,6 +120,7 @@ comptime {
     _ = @import("steps/scripts.zig");
     _ = @import("steps/hooks.zig");
     _ = @import("steps/ubuntu.zig");
+    _ = @import("steps/provisioned.zig");
     _ = @import("steps/Evaluator.zig");
     _ = @import("steps/Exec.zig");
     _ = @import("github/request_log.zig");
@@ -194,6 +195,7 @@ comptime {
     _ = @import("loop.zig");
     _ = @import("loop/job.zig");
     _ = @import("loop/exchange.zig");
+    _ = @import("loop/end_report.zig");
     _ = @import("loop/job_image.zig");
     _ = @import("loop/upload.zig");
     _ = @import("loop/idle.zig");
