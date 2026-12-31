@@ -17370,6 +17370,30 @@ test "native docker api: docker run's requests make a sandbox of the job's: its 
     }
 }
 
+test "native docker api: docker stop sends a container's own stop signal to its first process alone" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try apiRunConfig(arena, &tmp);
+    const step = api_tools ++
+        \\c -X POST 'http://localhost/v1.52/images/create?fromImage=zr-test/run&tag=1' >/dev/null
+        \\c -X POST -H 'Content-Type: application/json' -d '{"Image":"zr-test/run:1","StopSignal":"SIGUSR1","Cmd":["sh","-c","(trap \"echo child-heard\" USR1; while :; do sleep 0.1; done) & trap \"sleep 0.5; echo main-heard; exit 5\" USR1; echo ready; wait"]}' \
+        \\  'http://localhost/v1.52/containers/create?name=quits' >/dev/null
+        \\c -X POST http://localhost/v1.52/containers/quits/start
+        \\for _ in $(seq 300); do frames '/v1.52/containers/quits/logs?stdout=1' | grep -q ready && break; sleep 0.1; done
+        \\echo "stop: $(c -X POST -o /dev/null -w '%{http_code}' 'http://localhost/v1.52/containers/quits/stop?t=60')"
+        \\frames '/v1.52/containers/quits/logs?stdout=1'
+        \\echo "inspect: $(c http://localhost/v1.52/containers/quits/json | grep -o '"ExitCode":[0-9]*')"
+    ;
+    const got = try runNativeJob(arena, cfg, testJob(&.{testStep(step)}), .root);
+    errdefer std.debug.print("{s}\n", .{got.text});
+    try std.testing.expect(got.res.succeeded);
+    try expectAll(got.text, &.{ "stop: 204", "stdout: main-heard", "inspect: \"ExitCode\":5" });
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "child-heard\n") == null);
+}
+
 test "native docker api: docker run -u with a uid past the job's 65536 runs as it, as Docker does; a rootless runner refuses it by name" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();

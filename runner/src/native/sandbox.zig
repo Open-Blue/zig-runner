@@ -2662,6 +2662,15 @@ test "a signal waits for a step's own PID 1 to handle it, and goes on once it do
     try std.testing.expect(w.held == null);
 }
 
+test "a container's own stop signal is for its PID 1 alone, and a step has none" {
+    var w: Warning = .{ .pid1 = std.math.maxInt(linux.pid_t) };
+    try std.testing.expect(w.take(@backingInt(linux.SIG.QUIT)));
+    try std.testing.expect(w.sender == null and w.pending == null);
+    for ([_]u8{ 0, 65, 's' }) |byte| try std.testing.expect(!w.take(byte));
+    var step: Warning = .{ .pid1 = null };
+    try std.testing.expect(!step.take(@backingInt(linux.SIG.QUIT)));
+}
+
 test "a signal is held for PID 1 until it has exec'd the step's program" {
     // The test process is the helper's own forked child before its exec: same executable, same comm.
     var w: Warning = .init(linux.getpid());
@@ -3224,10 +3233,15 @@ const Warning = struct {
 
     /// A byte from the lifeline: false when it is no warning, which stops the step.
     fn take(w: *Warning, byte: u8) bool {
-        const sig = signalOf(byte) orelse return false;
+        const known = signalOf(byte);
+        // A container's own stop signal is its first process's alone, as Docker's is.
+        const sig = known orelse if (w.pid1 != null and byte >= 1 and byte <= 64)
+            @as(linux.SIG, @fromBackingInt(byte))
+        else
+            return false;
         w.drop();
         w.held = if (w.pid1 != null) sig else null;
-        w.pending = sig;
+        w.pending = known;
         w.tend();
         return true;
     }

@@ -771,6 +771,7 @@ fn writeConfig(
         try js.objectField("Healthcheck");
         try js.write(h);
     }
+    try cfg.declared.write(js);
     try js.endObject();
     try js.objectField("rootfs");
     try js.beginObject();
@@ -1281,6 +1282,7 @@ test "native oci push: a built image on a flattened base goes up and comes back 
         .workdir = "/app",
         .labels = &.{.{ .name = "org.opencontainers.image.title", .value = "app" }},
         .healthcheck = .{ .test_cmd = &.{ "CMD-SHELL", "ready" }, .interval_ns = 5_000_000_000 },
+        .declared = .{ .exposed = &.{"80/tcp"}, .volumes = &.{"/data"}, .stop_signal = "SIGINT", .on_build = &.{"RUN x"} },
     };
     const pushed = push(arena, testing.allocator, io, store, .{
         .lowers = &.{ l2.root, l1.root, b.root },
@@ -1312,6 +1314,9 @@ test "native oci push: a built image on a flattened base goes up and comes back 
         history: []const struct { created_by: []const u8 },
     };
     const cfg = try std.json.parseFromSliceLeaky(Cfg, arena, cfg_text, .{ .ignore_unknown_fields = true });
+    try testing.expect(std.mem.indexOf(u8, cfg_text,
+        \\"ExposedPorts":{"80/tcp":{}},"Volumes":{"/data":{}},"StopSignal":"SIGINT","OnBuild":["RUN x"]}
+    ) != null);
     try testing.expectEqualStrings("2023-11-14T22:13:20Z", cfg.created);
     try testing.expectEqualStrings("/app/main", cfg.config.Cmd[0]);
     try testing.expectEqualStrings("app", cfg.config.Labels.map.get("org.opencontainers.image.title").?);

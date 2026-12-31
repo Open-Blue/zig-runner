@@ -1971,6 +1971,16 @@ fn orNull(items: []const []const u8) ?[]const []const u8 {
     return if (items.len == 0) null else items;
 }
 
+const Empty = struct {};
+
+/// A set as Go writes one, an object of empty objects; `null` for an empty one.
+fn setJson(a: Allocator, items: []const []const u8) !?std.json.ArrayHashMap(Empty) {
+    if (items.len == 0) return null;
+    var out: std.json.ArrayHashMap(Empty) = .{};
+    for (items) |i| try out.map.put(a, i, .{});
+    return out;
+}
+
 /// What `docker image inspect` prints of one image.
 fn imageInspectJson(a: Allocator, n: docker_images.Named) ![]const u8 {
     const img = n.image;
@@ -1991,6 +2001,10 @@ fn imageInspectJson(a: Allocator, n: docker_images.Named) ![]const u8 {
             .WorkingDir = img.config.workdir,
             .Labels = try labelMap(a, img.config.labels),
             .Healthcheck = img.config.healthcheck,
+            .ExposedPorts = try setJson(a, img.config.declared.exposed),
+            .Volumes = try setJson(a, img.config.declared.volumes),
+            .StopSignal = img.config.declared.stop_signal,
+            .OnBuild = orNull(img.config.declared.on_build),
         },
         .Architecture = archName(),
         .Os = "linux",
@@ -2168,16 +2182,17 @@ fn resizeContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8
     return .{ .status = 200, .body = "", .content_type = "text/plain; charset=utf-8" };
 }
 
-/// `POST /containers/{id}/stop?t=N`: TERM, then KILL after `t` seconds (the container's
+/// `POST /containers/{id}/stop?t=N`: its stop signal, then KILL after `t` seconds (the container's
 /// `--stop-timeout`, or Docker's 10) if it has not ended; returns once it has.
 fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) !Answer {
     const t = &s.containers;
     const c = t.find(name) catch return noSuchContainer(a, name);
     defer t.release(c);
+    // As Docker's: a signal that cannot be read, which an image can have, is SIGTERM.
+    var sig = docker_containers.stopSignal(c.config.stop_signal) orelse .TERM;
     if (try queryParam(a, query, "signal")) |text| if (text.len > 0) {
-        const sig = signalOf(text);
-        if (sig == null or sig.? == .INT) return failure(a, 501, try std.fmt.allocPrint(a, "not supported by " ++
-            "zig-runner yet: stopping with the signal {s}; TERM and KILL are", .{try cleanText(a, text, 32)}));
+        sig = docker_containers.stopSignal(text) orelse
+            return failure(a, 400, try std.fmt.allocPrint(a, "invalid signal: {s}", .{try cleanText(a, text, 32)}));
     };
     if (!t.isRunning(c)) return not_modified;
     var secs: i64 = if (c.config.stop_timeout) |st| st else 10;
@@ -2186,7 +2201,7 @@ fn stopContainer(a: Allocator, s: *Server, name: []const u8, query: []const u8) 
     };
     const w = try t.watch();
     defer t.unwatch(w);
-    t.signal(c, if (secs == 0) .KILL else .TERM) catch return empty_answer;
+    t.signal(c, if (secs == 0) .KILL else sig) catch return empty_answer;
     defer t.stopped(c);
     // -1 waits for as long as it takes, as Docker's does.
     const deadline: ?u64 = if (secs < 0) null else nowMs() + @abs(secs) * 1000;
@@ -2464,6 +2479,7 @@ fn inspectContainer(a: Allocator, s: *Server, name: []const u8) !Answer {
             .OnBuild = null,
             .Labels = try labelMap(a, cfg.labels),
             .StopTimeout = cfg.stop_timeout,
+            .StopSignal = cfg.stop_signal,
             .Healthcheck = cfg.health,
         },
         .NetworkSettings = .{ .Bridge = "", .SandboxID = "", .Ports = published, .Networks = try endpointsJson(a, snap), .IPAddress = "" },
@@ -6967,6 +6983,38 @@ test "docker api: logs with --tail and -f, ps with filters, kill and stop, rm an
     const left = try createWith(f.path, a, "?name=left", "{\"Image\":\"sleeper:1\"}");
     try testing.expectEqual(@as(u16, 201), left.status);
     try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", "/containers/left/start")).status);
+    _ = f.finish();
+}
+
+test "docker api: stop sends the image's STOPSIGNAL, the create's over it, and the request's over both" {
+    var fr: FakeRunner = .{};
+    var f = try startRunning(&fr);
+    errdefer _ = f.finish();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var img = testImage('8');
+    img.config.cmd = &.{"sleep"};
+    img.config.declared = .{ .exposed = &.{"80/tcp"}, .volumes = &.{"/data"}, .stop_signal = "SIGQUIT", .on_build = &.{"RUN x"} };
+    _ = try f.server.images.put(img, "nginx:1");
+    const shown = (try call(f.path, a, "GET", "/images/nginx:1/json")).body;
+    try expectContains(shown,
+        \\"ExposedPorts":{"80/tcp":{}},"Volumes":{"/data":{}},"StopSignal":"SIGQUIT","OnBuild":["RUN x"]
+    );
+    for ([_][4][]const u8{
+        .{ "image", "", "", "got signal 3\n" },
+        .{ "create", ",\"StopSignal\":\"SIGUSR1\"", "", "got signal 10\n" },
+        .{ "request", ",\"StopSignal\":\"SIGUSR1\"", "?signal=INT", "got signal 2\n" },
+    }) |t| {
+        const body = try std.fmt.allocPrint(a, "{{\"Image\":\"nginx:1\"{s}}}", .{t[1]});
+        try testing.expectEqual(@as(u16, 201), (try createWith(f.path, a, try std.fmt.allocPrint(a, "?name={s}", .{t[0]}), body)).status);
+        const at = try std.fmt.allocPrint(a, "/containers/{s}", .{t[0]});
+        try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", try std.fmt.allocPrint(a, "{s}/start", .{at}))).status);
+        try testing.expectEqual(@as(u16, 204), (try call(f.path, a, "POST", try std.fmt.allocPrint(a, "{s}/stop{s}", .{ at, t[2] }))).status);
+        const logs = try call(f.path, a, "GET", try std.fmt.allocPrint(a, "{s}/logs?stdout=1", .{at}));
+        try expectContains(try demux(a, logs.body), t[3]);
+    }
+    try expectAnswer(try createWith(f.path, a, "", "{\"Image\":\"nginx:1\",\"StopSignal\":\"BOGUS\"}"), 400, "invalid signal: BOGUS");
     _ = f.finish();
 }
 

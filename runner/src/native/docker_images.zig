@@ -60,6 +60,7 @@ pub const Config = struct {
     labels: []const images.Label = &.{},
     /// Its `HEALTHCHECK`: what a container of it is checked by, unless its create says otherwise.
     healthcheck: ?health.ImageCheck = null,
+    declared: images.Declared = .{},
 };
 
 pub const Image = struct {
@@ -156,6 +157,7 @@ pub const Index = struct {
                     .user = try a.dupe(u8, img.config.user),
                     .labels = try dupeLabels(a, img.config.labels),
                     .healthcheck = if (img.config.healthcheck) |h| try h.dupe(a) else null,
+                    .declared = try img.config.declared.dupe(a),
                 },
                 .lowers = try dupeAll(a, img.lowers),
                 .base = try a.dupe(u8, img.base),

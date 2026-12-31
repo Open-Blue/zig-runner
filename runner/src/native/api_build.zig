@@ -279,6 +279,7 @@ pub fn imageOf(
         field(&h, l.value);
     }
     if (config.healthcheck) |c| field(&h, try std.json.Stringify.valueAlloc(a, c, .{}));
+    field(&h, try std.json.Stringify.valueAlloc(a, config.declared, .{}));
     const id = try std.fmt.allocPrint(a, "sha256:{s}", .{&std.fmt.bytesToHex(h.finalResult(), .lower)});
     // Copied: what the build made is in its own arena, gone when it returns.
     return .{
@@ -292,6 +293,7 @@ pub fn imageOf(
             .user = try a.dupe(u8, config.user),
             .labels = try docker_images.dupeLabels(a, config.labels),
             .healthcheck = if (config.healthcheck) |c| try c.dupe(a) else null,
+            .declared = try config.declared.dupe(a),
         },
         .lowers = try dupeAll(a, lowers),
         .base = try a.dupe(u8, base),
@@ -348,6 +350,9 @@ test "an API build's image ID is what the image is: its layers and its config" {
         .healthcheck = .{ .test_cmd = &.{ "CMD", "/ready" }, .retries = 2 },
     }, "", 1);
     try std.testing.expect(!std.mem.eql(u8, one.id, checked.id));
+    const declared = try imageOf(arena.allocator(), &.{"/a"}, .{ .rootfs = "", .declared = .{ .stop_signal = "SIGINT" } }, "", 1);
+    try std.testing.expectEqualStrings("SIGINT", declared.config.declared.stop_signal);
+    try std.testing.expect(!std.mem.eql(u8, declared.id, (try imageOf(arena.allocator(), &.{"/a"}, .{ .rootfs = "" }, "", 1)).id));
     try std.testing.expectEqualStrings("/ready", checked.config.healthcheck.?.test_cmd[1]);
     try std.testing.expectEqual(@as(u32, 2), checked.config.healthcheck.?.retries);
 }

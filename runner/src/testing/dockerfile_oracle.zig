@@ -140,6 +140,9 @@ fn configLines(arena: Allocator, c: images.Image) ![]const Entry {
     try out.append(arena, .{ .path = "config:cmd", .line = try joinList(arena, c.cmd) });
     try out.append(arena, .{ .path = "config:workdir", .line = if (c.workdir.len == 0) "/" else c.workdir });
     try out.append(arena, .{ .path = "config:user", .line = if (images.runsAsRoot(c.user)) "root" else c.user });
+    try out.append(arena, .{ .path = "config:exposed", .line = try joinList(arena, c.declared.exposed) });
+    try out.append(arena, .{ .path = "config:volumes", .line = try joinList(arena, c.declared.volumes) });
+    try out.append(arena, .{ .path = "config:stop-signal", .line = c.declared.stop_signal });
     for (c.labels) |l| try out.append(arena, .{
         .path = try std.fmt.allocPrint(arena, "config:label:{s}", .{l.name}),
         .line = l.value,
