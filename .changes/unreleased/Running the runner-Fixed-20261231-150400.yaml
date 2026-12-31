@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Fixed
+body: '`zig-runner setup` registers the runner last, once all its service needs is in place. A machine that could not take the service was left with a runner on the forge.'
+time: 2026-12-31T15:04:00-05:00
+custom:
+    PR: "1058"

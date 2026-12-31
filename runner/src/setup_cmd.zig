@@ -22,6 +22,7 @@ const registration = @import("github/registration.zig");
 const token_cmd = @import("token_cmd.zig");
 const net = @import("native/net.zig");
 const broker = @import("github/broker.zig");
+const logfmt = @import("logfmt.zig");
 const forge_poller = @import("gitea/poller.zig");
 const forge_state = @import("gitea/state.zig");
 const Platform = @import("config.zig").Platform;
@@ -262,6 +263,14 @@ fn templateUnit(arena: Allocator) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "# Written by zig-runner setup: one service for each " ++ settings_dir ++ "/NAME.env.\n{s}", .{text});
 }
 
+/// Where `Setup.place` writes: another directory in the tests.
+const Place = struct {
+    state_dir: []const u8,
+    program: []const u8 = program_path,
+    unit: []const u8 = unit_path,
+    settings_dir: []const u8 = settings_dir,
+};
+
 /// One set-up, with where it writes to: another directory in the tests.
 pub const Setup = struct {
     arena: Allocator,
@@ -292,7 +301,12 @@ pub const Setup = struct {
     pub fn write(s: Setup, path: []const u8, text: []const u8, permissions: Io.File.Permissions) !void {
         var f = try Io.Dir.cwd().createFile(s.io, path, .{ .exclusive = true, .permissions = permissions });
         defer f.close(s.io);
+        errdefer s.remove(path);
         try f.writeStreamingAll(s.io, text);
+    }
+
+    fn remove(s: Setup, path: []const u8) void {
+        Io.Dir.cwd().deleteFile(s.io, path) catch |e| logfmt.warn("setup_file_not_removed", "path={f} err={t}", .{ logfmt.q(path), e });
     }
 
     /// Whether a runner here has `name`, or left its registration.
@@ -358,15 +372,17 @@ pub const Setup = struct {
 
     /// Registers the runner `name` on `cfg`'s instance with `token`, a registration token or (with
     /// `credential_scope`) an access token, and keeps it where the service looks (`forge_poller`).
-    fn enroll(s: Setup, cfg: *const Config, name: []const u8, state_dir: []const u8, token: []const u8, credential_scope: ?[]const u8, refusal: *forge_poller.Refusal) ![]const u8 {
+    /// `made` is its name once the instance has it, for a failure to keep it.
+    fn enroll(s: Setup, cfg: *const Config, name: []const u8, state_dir: []const u8, token: []const u8, credential_scope: ?[]const u8, refusal: *forge_poller.Refusal, made: *?[]const u8) ![]const u8 {
         var with = cfg.*;
         if (credential_scope) |scope| {
             with.gitea_api_token = token;
             with.gitea_scope = scope;
         } else with.gitea_registration_token = token;
-        const made = try forge_poller.enroll(s.arena, s.io, &with, name, refusal);
-        try forge_state.save(s.arena, s.io, state_dir, try forge_state.fileName(s.arena, cfg.name_prefix), made.state);
-        return made.state.name;
+        const state = (try forge_poller.enroll(s.arena, s.io, &with, name, refusal)).state;
+        made.* = state.name;
+        try forge_state.save(s.arena, s.io, state_dir, try forge_state.fileName(s.arena, cfg.name_prefix), state);
+        return state.name;
     }
 
     /// A registration token made with `credential`, which only this call sees.
@@ -378,16 +394,25 @@ pub const Setup = struct {
 
     /// Registers the runner `name` for `cfg` and keeps it where the service looks
     /// (`loop.claimOrRegister`): its name, or null when GitHub refused, with why in `refusal`.
-    fn register(s: Setup, cfg: *const Config, name: []const u8, state_dir: []const u8, token: []const u8, refusal: *jitconfig.Refusal) !?[]const u8 {
+    /// `made` is as `enroll`'s.
+    fn register(s: Setup, cfg: *const Config, name: []const u8, state_dir: []const u8, token: []const u8, refusal: *jitconfig.Refusal, made: *?[]const u8) !?[]const u8 {
         const key = try registration.newKey(s.arena, s.io);
         const jit = registration.register(s.arena, s.io, cfg, token, name, key, refusal) catch |e| switch (e) {
             error.RegistrationRefused => return null,
             else => return e,
         };
+        made.* = jit.runner_name;
         try Io.Dir.cwd().createDirPath(s.io, state_dir);
         var kept = try registration.save(s.arena, s.io, try registrationsDir(s.arena, cfg.name_prefix, state_dir), jit);
         kept.release(s.io);
         return jit.runner_name;
+    }
+
+    /// Why there is no runner to start; one the forge has already (`made`) is named, to be removed.
+    fn unregistered(s: Setup, target: Target, made: ?[]const u8, state_dir: []const u8, e: anyerror) !u8 {
+        const name = made orelse return s.stop(.github, "the runner could not be registered ({t})", .{e});
+        return s.stop(.config, "{s} has the runner {s}, but its key could not be kept in {s} ({t}). Remove that runner from the " ++
+            "list at {s}, then run this again", .{ target.forge(), name, state_dir, e, std.mem.cutSuffix(u8, target.page, "/new") orelse target.page });
     }
 
     /// The machine check, its failures and warnings alone said. The failures left, and whether the
@@ -413,12 +438,29 @@ pub const Setup = struct {
 
     /// This program at `program_path`, unless one is there: the other runners' too, updated on its own
     /// (docs/running.md, "Update").
-    fn install(s: Setup) !void {
-        if (s.exists(program_path)) return;
+    fn install(s: Setup, to: []const u8) !void {
+        if (s.exists(to)) return;
         const self = try std.process.executablePathAlloc(s.io, s.arena);
         const cwd = Io.Dir.cwd();
-        try cwd.createDirPath(s.io, std.fs.path.dirname(program_path).?);
-        try cwd.copyFile(self, cwd, program_path, s.io, .{ .permissions = .fromMode(0o755) });
+        try cwd.createDirPath(s.io, std.fs.path.dirname(to).?);
+        try cwd.copyFile(self, cwd, to, s.io, .{ .permissions = .fromMode(0o755) });
+    }
+
+    /// Everything the service of the runner `name` needs but its registration, so that a machine
+    /// that cannot take it leaves no runner on the forge. The settings come last: they take the name.
+    /// `path` is what was being written, for the failure.
+    fn place(s: Setup, at: Place, name: []const u8, settings: []const u8, path: *[]const u8) !void {
+        const cwd = Io.Dir.cwd();
+        path.* = at.state_dir;
+        try cwd.createDirPath(s.io, at.state_dir);
+        path.* = at.program;
+        try s.install(at.program);
+        path.* = at.unit;
+        if (!s.exists(at.unit)) try s.write(at.unit, try templateUnit(s.arena), .fromMode(0o644));
+        path.* = at.settings_dir;
+        _ = try cwd.createDirPathStatus(s.io, at.settings_dir, .fromMode(0o700));
+        path.* = try std.fmt.allocPrint(s.arena, "{s}/{s}.env", .{ at.settings_dir, name });
+        try s.write(path.*, settings, .fromMode(0o600));
     }
 
     /// Whether the service is still up after 10 s: a runner the forge or the machine refuses stops sooner.
@@ -707,14 +749,25 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
             "personal access token ({t}, HTTP {d}: {s}). It needs \"Administration: Read and write\" on the repository, or " ++
             "\"Self-hosted runners: Read and write\" on the organization", .{ e, @backingInt(failure.status), failure.message });
     }
+    const settings_path = try settingsPath(arena, name);
+    var writing: []const u8 = "";
+    s.place(.{ .state_dir = state_dir }, name, try settingsText(arena, name, target, o.labels), &writing) catch |e|
+        return s.stop(.config, "{s} could not be written ({t}). No runner was registered", .{ writing, e });
+    // A runner not registered leaves its name free.
+    var kept = false;
+    defer if (!kept) s.remove(settings_path);
+    if (!s.runs(&.{ "systemctl", "daemon-reload" }))
+        return s.stop(.config, "systemctl daemon-reload failed. No runner was registered", .{});
+
     try s.say("Registering with {s} ({s})...", .{ o.url, target.forge() });
     const uts = std.posix.uname();
     const remote = try remoteName(arena, io, std.mem.sliceTo(&uts.nodename, 0), name);
+    var made: ?[]const u8 = null;
     const registered = if (target.platform == .github) registered: {
         var refusal: jitconfig.Refusal = .{};
-        const made = s.register(&cfg, remote, state_dir, token, &refusal) catch |e|
-            return s.stop(.github, "the runner could not be registered ({t})", .{e});
-        break :registered made orelse return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one " ++
+        const answered_name = s.register(&cfg, remote, state_dir, token, &refusal, &made) catch |e|
+            return s.unregistered(target, made, state_dir, e);
+        break :registered answered_name orelse return s.stop(.github, "GitHub refused the token (HTTP {d}). It lasts an hour and is for one " ++
             "repository or organization: get a new one from the same page and run this again", .{@backingInt(refusal.status)});
     } else registered: {
         var scope: ?[]const u8 = null;
@@ -724,7 +777,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
             (s.ownerScope(target.instance, page.?.owner, token) catch |e| return s.stop(.github, "{s} does not answer ({t})", .{ target.instance, e })) orelse
                 return s.stop(.config, "that access token is not valid, or not for {s}: it must be that user's, or of a member of that organization", .{page.?.owner});
         var refusal: forge_poller.Refusal = .{};
-        break :registered s.enroll(&cfg, remote, state_dir, token, scope, &refusal) catch |e| switch (e) {
+        break :registered s.enroll(&cfg, remote, state_dir, token, scope, &refusal, &made) catch |e| switch (e) {
             error.Rejected, error.Unauthenticated => return s.stop(.github, "{s} refused the {s} (HTTP {d}: {s}). {s} shows a registration token", .{
                 target.forge(),
                 if (credential) @as([]const u8, "access token: it needs the write permission for that page's runners") else "registration token",
@@ -732,19 +785,13 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer)
                 refusal.failure.message,
                 target.page,
             }),
-            else => return s.stop(.github, "the runner could not be registered ({t})", .{e}),
+            else => return s.unregistered(target, made, state_dir, e),
         };
     };
+    kept = true;
 
-    try s.install();
-    const settings_path = try settingsPath(arena, name);
-    _ = try Io.Dir.cwd().createDirPathStatus(io, settings_dir, .fromMode(0o700));
-    try s.write(settings_path, try settingsText(arena, name, target, o.labels), .fromMode(0o600));
-    if (!s.exists(unit_path)) try s.write(unit_path, try templateUnit(arena), .fromMode(0o644));
     const service = try std.fmt.allocPrint(arena, "zig-runner@{s}.service", .{name});
-    if (!s.runs(&.{ "systemctl", "daemon-reload" }) or !s.runs(&.{ "systemctl", "enable", "--now", service }) or
-        !try s.staysUp(service))
-    {
+    if (!s.runs(&.{ "systemctl", "enable", "--now", service }) or !try s.staysUp(service)) {
         try s.say("\nThe runner is registered, but its service did not start. Its log says why:\n  journalctl -u zig-runner@{s}", .{name});
         return @backingInt(Exit.internal);
     }
@@ -892,8 +939,9 @@ test "setup keeps the runner it registers where the service claims it, and not t
     try testing.expect(!try s.taken(state, "r-2"));
     var failure: token_cmd.Failure = .{};
     const token = try s.mint(&cfg, "ghp_test", &failure);
+    var made: ?[]const u8 = null;
     try testing.expectEqualStrings("AREGTOKEN", token);
-    const name = (try s.register(&cfg, "host-r-2-0", state, token, &refusal)).?;
+    const name = (try s.register(&cfg, "host-r-2-0", state, token, &refusal, &made)).?;
     try testing.expect(try s.taken(state, "r-2"));
     try testing.expect(!try s.taken(state, "r-3"));
     const dir = try registrationsDir(arena, "r-2", state);
@@ -903,6 +951,47 @@ test "setup keeps the runner it registers where the service claims it, and not t
     const file = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, name });
     const text = try Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(1 << 16));
     try testing.expect(std.mem.indexOf(u8, text, "AREGTOKEN") == null and std.mem.indexOf(u8, text, "ghp_test") == null);
+}
+
+test "what the service needs is written before the runner is registered, and a failure leaves its name free" {
+    var r: ForgeRig = undefined;
+    try r.init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var at: Place = .{
+        .state_dir = try std.fs.path.join(arena, &.{ root, "state" }),
+        .program = try std.fs.path.join(arena, &.{ root, "bin/zig-runner" }),
+        .unit = try std.fs.path.join(arena, &.{ root, "units/zig-runner@.service" }),
+        .settings_dir = try std.fs.path.join(arena, &.{ root, "etc" }),
+    };
+    const settings = try std.fs.path.join(arena, &.{ at.settings_dir, "app.env" });
+    var path: []const u8 = "";
+    // No directory of systemd's to write the unit in.
+    try testing.expectError(error.FileNotFound, r.s.place(at, "app", "A=1\n", &path));
+    try testing.expectEqualStrings(at.unit, path);
+    try testing.expect(!r.s.exists(settings));
+    try tmp.dir.createDir(io, "units", .default_dir);
+    try r.s.place(at, "app", "A=1\n", &path);
+    for ([_][]const u8{ at.program, at.unit, settings }) |p| try testing.expect(r.s.exists(p));
+
+    // Registered, and its key not kept: named, for its removal.
+    at.state_dir = settings;
+    try r.server.reply("Register", "200 OK", "{\"runner\":{\"id\":\"7\",\"uuid\":\"uuid-r\",\"token\":\"key-r\",\"name\":\"host-app-0\"}}");
+    const target = try r.s.forgeTarget(.gitea, .{ .instance = r.url, .owner = "acme", .repo = "app" });
+    var environ: std.process.Environ.Map = .init(arena);
+    try @import("env_file.zig").apply(&environ, try @import("env_file.zig").parse(arena, try settingsText(arena, "app", target, "zig")));
+    const cfg = try Config.load(&environ, &.{"zig-runner"});
+    var refusal: forge_poller.Refusal = .{};
+    var made: ?[]const u8 = null;
+    if (r.s.enroll(&cfg, "host-app-0", at.state_dir, "given", null, &refusal, &made)) |_| return error.TestUnexpectedResult else |e| {
+        _ = try r.s.unregistered(target, made, at.state_dir, e);
+    }
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "Gitea has the runner host-app-0, but its key could not be kept") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out.written(), "key-r") == null);
 }
 
 test "a page on another host is a Gitea or Forgejo instance's: its scope's page of runners" {
@@ -1026,7 +1115,8 @@ test "setup keeps the Gitea or Forgejo runner it registers where the service loo
         try r.server.replyAlways(runners, "201 Created", "{\"id\":8,\"uuid\":\"uuid-c\",\"token\":\"key-c\"}");
         try testing.expect(!try r.s.taken(state, "app"));
         var refusal: forge_poller.Refusal = .{};
-        const name = try r.s.enroll(&cfg, "host-app-0", state, "given", if (credential) target.scope else null, &refusal);
+        var made: ?[]const u8 = null;
+        const name = try r.s.enroll(&cfg, "host-app-0", state, "given", if (credential) target.scope else null, &refusal, &made);
         try testing.expectEqualStrings("host-app-0", name);
         try testing.expect(try r.s.taken(state, "app") and !try r.s.taken(state, "app-2"));
         const kept = (try forge_state.load(arena, testing.io, state, try forge_state.fileName(arena, cfg.name_prefix))).?;
