@@ -82,6 +82,9 @@ pub const Runs = struct {
         var why: []const u8 = "";
         const img = b.pullImage(ref, creds, &why) catch |e| {
             if (e == error.Canceled) return e;
+            if (e == error.AddressRefused) return .{ .failed = try std.fmt.allocPrint(a, "not " ++
+                "supported by zig-runner yet: {s}; this job has a network of its own, and the " ++
+                "runner pulls from the host's, where such an address is not the job's", .{why}) };
             return .{ .failed = try std.fmt.allocPrint(a, "pulling {s}: {s}", .{ ref, if (why.len > 0) why else @errorName(e) }) };
         };
         if (img.digest) |d| progress.say(try std.fmt.allocPrint(a, "Digest: {s}\n", .{d}));
@@ -98,11 +101,6 @@ pub const Runs = struct {
         const x: *Runs = @ptrCast(@alignCast(ptr));
         const b = x.gate.enter() orelse return .{ .failed = ended_step };
         defer x.gate.leave();
-        // The push is made from the runner's network. A root runner's jobs have one of their own,
-        // where loopback is the job's (a registry in its `services:` on `localhost`, which the
-        // runner does not reach), and link-local is closed to them (cloud metadata, `net.zig`):
-        // the push goes to neither, whatever name or redirect leads there.
-        const own_network = b.how.userns == .mapped;
         var why: []const u8 = "";
         const pushed = oci_push.push(a, x.gpa, x.io, .{ .root = b.store_cfg.root }, .{
             .lowers = req.image.lowers,
@@ -114,7 +112,7 @@ pub const Runs = struct {
             .creds = req.creds,
             .base = if (req.image.base.len > 0) req.image.base else null,
             .ids = b.ids(),
-            .deny = if (own_network) .local else .none,
+            .deny = b.deniedToJob(),
             .progress = req.progress,
         }, &why) catch |e| {
             if (e == error.Canceled) return e;
@@ -137,7 +135,7 @@ pub const Runs = struct {
             .io = x.io,
             .ref = req.server,
             .creds = req.creds,
-            .deny = if (b.how.userns == .mapped) .local else .none,
+            .deny = b.deniedToJob(),
         };
         c.login() catch |e| return switch (e) {
             error.Canceled, error.OutOfMemory => e,

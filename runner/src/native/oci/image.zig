@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const registry = @import("registry.zig");
+const net_client = @import("../../net_client.zig");
 const logfmt = @import("../../logfmt.zig");
 const layer = @import("layer.zig");
 const Store = @import("Store.zig");
@@ -45,6 +46,9 @@ pub const Request = struct {
     /// Where a `Bearer` challenge's token comes from first (`registry.TokenSource`): a BuildKit
     /// session's client. Only with `creds`, which say whose the pull is (the tag's record).
     tokens: ?*registry.TokenSource = null,
+    /// Addresses the pull does not connect to (`registry.Client.deny`). With loopback among them, an
+    /// image the store has from a pull that could go there is not taken before its registry was asked.
+    deny: net_client.Deny = .none,
     /// Give files the image's owners (a root runner; `layer.Options.owners`).
     owners: bool,
     /// Keep the layers' blobs in the store, for the images that share them and for what is built
@@ -134,9 +138,12 @@ pub fn pull(
             error.OutOfMemory, error.Canceled => |x| return x,
             else => null,
         };
-        if (known) |m| if (registry.validDigest(m)) {
+        var words = std.mem.tokenizeScalar(u8, known orelse "", ' ');
+        const m = words.next() orelse "";
+        const remote = std.mem.eql(u8, words.next() orelse "", remote_mark);
+        if (registry.validDigest(m) and (remote or !shutsLoopback(req.deny))) {
             if (try fromKnown(arena, io, store, d, m, req.owners)) |img| return img;
-        };
+        }
     };
 
     // A tag resolved lately, or whose last resolution the registry may fail to repeat.
@@ -144,7 +151,7 @@ pub fn pull(
     const known_tag: ?TagRecord = if (tag_path) |p| try readTag(arena, io, p) else null;
     if (known_tag) |k| {
         const age = std.Io.Clock.real.now(io).toSeconds() - k.at;
-        if (age >= 0 and age < req.tag_ttl_s) {
+        if (age >= 0 and age < req.tag_ttl_s and (k.remote or !shutsLoopback(req.deny))) {
             if (try fromKnown(arena, io, store, k.top, k.manifest, req.owners)) |img| return img;
         }
     }
@@ -157,7 +164,15 @@ pub fn pull(
     const covered = max_stale > 0 and age_s >= 0 and age_s <= max_stale;
     var fallback: ?Image = if (known_tag != null and covered) try fromKnown(arena, io, store, known_tag.?.top, known_tag.?.manifest, req.owners) else null;
     errdefer if (fallback) |f| f.lock.close(io);
-    var c: registry.Client = .{ .arena = arena, .io = io, .ref = ref, .creds = req.creds, .tokens = if (req.creds != null) req.tokens else null, .wait_on_limit = fallback == null };
+    var c: registry.Client = .{
+        .arena = arena,
+        .io = io,
+        .ref = ref,
+        .creds = req.creds,
+        .tokens = if (req.creds != null) req.tokens else null,
+        .wait_on_limit = fallback == null,
+        .deny = req.deny,
+    };
     errdefer if (c.why.len > 0 and why.len == 0) {
         why.* = c.why;
     };
@@ -173,7 +188,7 @@ pub fn pull(
         const k = known_tag.?;
         if (c.head(ref.reference())) |named| {
             if (named) |d| if (std.mem.eql(u8, d, k.top)) {
-                if (tag_path) |p| try writeTag(arena, io, p, k.top, k.manifest);
+                if (tag_path) |p| try writeTag(arena, io, p, k.top, k.manifest, req.deny);
                 img.reused = try std.fmt.allocPrint(arena, "{s} is still {s}: the registry confirmed it by a HEAD " ++
                     "(last confirmed {d} s ago)", .{ req.image, k.top, age_s });
                 return img.*;
@@ -226,8 +241,11 @@ pub fn pull(
         why.* = try std.fmt.allocPrint(arena, "{s}: the manifest is not an image's", .{req.image});
         return error.BadManifest;
     }
-    if (ref.digest) |d| if (req.creds == null) try writeRef(arena, io, try store.refPath(arena, d, platform.name()), man.digest);
-    if (tag_path) |p| try writeTag(arena, io, p, top.digest, man.digest);
+    if (ref.digest) |d| if (req.creds == null) {
+        const text = try std.mem.concat(arena, u8, &.{ man.digest, markOf(req.deny) });
+        try writeRef(arena, io, try store.refPath(arena, d, platform.name()), text);
+    };
+    if (tag_path) |p| try writeTag(arena, io, p, top.digest, man.digest, req.deny);
 
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     var unpack: Unpack = .{
@@ -301,7 +319,22 @@ fn fromKnown(arena: Allocator, io: std.Io, store: Store, digest: []const u8, man
 
 /// What a tag resolved to, and when (epoch seconds): `<manifest> <top> <at>`, the platform's
 /// manifest and what the tag named (the index, for a multi-platform image).
-const TagRecord = struct { manifest: []const u8, top: []const u8, at: i64 };
+const TagRecord = struct { manifest: []const u8, top: []const u8, at: i64, remote: bool };
+
+/// The last word of a record, a tag's or a pinned reference's, whose pull could not connect to
+/// loopback (`Request.deny`): the registry it asked is not on this machine.
+const remote_mark = "remote";
+
+fn markOf(deny: net_client.Deny) []const u8 {
+    return if (shutsLoopback(deny)) " " ++ remote_mark else "";
+}
+
+fn shutsLoopback(deny: net_client.Deny) bool {
+    return switch (deny) {
+        .none, .link_local => false,
+        .local, .private => true,
+    };
+}
 
 /// Where the tag's record is: named by an HMAC-SHA256 of the reference and of who asked
 /// (`anonymous`, or the credentials' user and password), keyed by the store's own secret
@@ -384,11 +417,20 @@ fn readTag(arena: Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, C
     const top = it.next() orelse return null;
     const at = std.fmt.parseInt(i64, it.next() orelse return null, 10) catch return null;
     if (!registry.validDigest(manifest) or !registry.validDigest(top)) return null;
-    return .{ .manifest = manifest, .top = top, .at = at };
+    const remote = std.mem.eql(u8, it.next() orelse "", remote_mark);
+    return .{ .manifest = manifest, .top = top, .at = at, .remote = remote };
 }
 
-fn writeTag(arena: Allocator, io: std.Io, path: []const u8, top: []const u8, manifest: []const u8) error{ OutOfMemory, Canceled }!void {
-    const text = try std.fmt.allocPrint(arena, "{s} {s} {d}\n", .{ manifest, top, std.Io.Clock.real.now(io).toSeconds() });
+fn writeTag(
+    arena: Allocator,
+    io: std.Io,
+    path: []const u8,
+    top: []const u8,
+    manifest: []const u8,
+    deny: net_client.Deny,
+) error{ OutOfMemory, Canceled }!void {
+    const at = std.Io.Clock.real.now(io).toSeconds();
+    const text = try std.fmt.allocPrint(arena, "{s} {s} {d}{s}\n", .{ manifest, top, at, markOf(deny) });
     try writeRef(arena, io, path, text);
 }
 
@@ -787,6 +829,23 @@ const Prefetch = struct {
 // --- tests ---
 
 const testing = std.testing;
+
+test "native oci tag record: it says whether the pull that made it refused local addresses" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.fmt.allocPrint(arena, "{s}/tag", .{root});
+    const digest = "sha256:" ++ @as([64]u8, @splat('a'));
+    for ([_]net_client.Deny{ .local, .link_local, .none }) |deny| {
+        try writeTag(arena, testing.io, path, digest, digest, deny);
+        const got = (try readTag(arena, testing.io, path)).?;
+        try testing.expectEqual(deny == .local, got.remote);
+        try testing.expectEqualStrings(digest, got.manifest);
+    }
+}
 
 test "native oci platform pick: linux on this architecture, its variant first, never an attestation" {
     const list = [_]Descriptor{

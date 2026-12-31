@@ -135,6 +135,7 @@ pub fn unsupported(
     job: job_mod.Job,
     cfg: Backend.Config,
 ) !?[]const u8 {
+    const deny = Backend.denied(std.os.linux.geteuid() == 0, cfg.registry_loopback);
     for (job.steps) |step| {
         const d = switch (step.action) {
             .docker => |d| d,
@@ -144,7 +145,7 @@ pub fn unsupported(
         // job for an image no step uses (#351). A step that may run is pulled: the job cannot
         // start without it.
         if (try expr.neverTrue(arena, step.condition)) continue;
-        switch (try find(arena, gpa, io, cfg.images, cfg.store, d.image, cfg.image_tag_ttl_s, null)) {
+        switch (try find(arena, gpa, io, cfg.images, cfg.store, d.image, deny, cfg.image_tag_ttl_s, null)) {
             .missing => |why| return why,
             // GitHub's documentation asks for root ("Docker actions must be run by the default
             // Docker user"); another USER would need the directories it writes, which here are
@@ -167,10 +168,11 @@ pub fn find(
     dir: []const u8,
     store: []const u8,
     ref: []const u8,
+    deny: net_client.Deny,
     tag_ttl_s: u32,
     held: ?*std.ArrayList(std.Io.File),
 ) !images.Found {
-    return findWith(arena, gpa, io, dir, store, ref, tag_ttl_s, held, null, null);
+    return findWith(arena, gpa, io, dir, store, ref, tag_ttl_s, held, null, null, deny);
 }
 
 /// `find` with the credentials of whoever asked (`creds`, and `tokens` for a token challenge;
@@ -186,11 +188,12 @@ fn findWith(
     held: ?*std.ArrayList(std.Io.File),
     creds: ?registry.Credentials,
     tokens: ?*registry.TokenSource,
+    deny: net_client.Deny,
 ) !images.Found {
     if (dir.len > 0) return images.lookup(arena, io, dir, ref);
     var why: []const u8 = "";
     const owners = std.os.linux.geteuid() == 0;
-    const img = Backend.pullAt(arena, gpa, io, store, owners, ref, creds, tokens, tag_ttl_s, &why) catch |e| {
+    const img = Backend.pullAt(arena, gpa, io, store, owners, ref, creds, tokens, deny, tag_ttl_s, &why) catch |e| {
         if (e == error.Canceled) return e;
         return .{ .missing = try std.fmt.allocPrint(arena, "the image {s} could not be pulled " ++
             "natively: {s}", .{ ref, if (why.len > 0) why else @errorName(e) }) };
@@ -220,7 +223,7 @@ pub fn run(
     const arena = b.arena;
     var img_lowers: []const []const u8 = &.{};
     const ref, const img = switch (dr.image) {
-        .pull => |r| .{ r, switch (try find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, r, b.image_tag_ttl_s, &b.held)) {
+        .pull => |r| .{ r, switch (try find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, r, b.deniedToJob(), b.image_tag_ttl_s, &b.held)) {
             .image => |i| i,
             .missing => |why| {
                 _ = try x.actionFailed(num, "could not pull {s} for {s}: {s}", .{ r, dr.label, why });
@@ -493,7 +496,20 @@ const Planning = struct {
             };
         } else |_| {};
         // In the job's arena: a pull's lock is the job's (`Backend.held`), and so is the store's state.
-        switch (try findWith(b.arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, ref, b.image_tag_ttl_s, &b.held, creds, if (p.auth) |au| &au.tokens else null)) {
+        const tokens = if (p.auth) |au| &au.tokens else null;
+        switch (try findWith(
+            b.arena,
+            b.gpa,
+            b.io,
+            b.images_dir,
+            b.store_cfg.root,
+            ref,
+            b.image_tag_ttl_s,
+            &b.held,
+            creds,
+            tokens,
+            b.deniedToJob(),
+        )) {
             .image => |i| {
                 try p.material(ref, i.digest orelse "");
                 return .{ .config = i, .id = if (p.digests) try baseId(arena, b.io, i) else "" };

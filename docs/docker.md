@@ -40,7 +40,7 @@ Docker, `COPY --from` takes no variable: name a stage with `FROM` and copy from 
 ## What is different
 
 - **Logging in.** `docker login` and `docker/login-action` work. On a root runner they cannot reach a
-  registry on the job's own `localhost`, and neither can `docker push`.
+  registry on the job's own `localhost`.
 - **One network.** All containers of a job share one network. They find each other by name, but two
   of them cannot listen on the same port, even in two Compose networks.
 - **Ports** are published to your job, not to the machine. `localhost:8080` in a step reaches
@@ -49,8 +49,13 @@ Docker, `COPY --from` takes no variable: name a stage with `FROM` and copy from 
   as `/app` and `/app/node_modules`, is refused.
 - **Build cache.** Layers stay on the machine between jobs, so `type=gha` works and sends nothing to
   GitHub. Other cache types are skipped with a warning.
-- **Pushing to `localhost`.** The runner sends the push, not your job. When the runner runs as root,
-  it cannot reach a registry in the job's `services:`.
+- **Images on `localhost`.** The runner pulls and pushes them, not your job. A runner that runs as
+  root refuses a registry on the machine's own `localhost` or on a link-local address, for every
+  image a job names: `docker pull`, `docker push`, `FROM`, `COPY --from`, `container:`, `services:`
+  and `docker://`. A registry that the job itself started cannot be reached this way either.
+  If the machine has a registry that every job may use, its operator can set
+  `RUNNER_NATIVE_REGISTRY_LOOPBACK=true`. A registry at the machine's network address needs no
+  setting.
 - **Damaged archives.** `ADD` of a gzip or zstd archive whose checksum is wrong fails the build.
   Docker unpacks it.
 - **Rootless runners.** Containers run as root only, so `docker run -u` with another user is

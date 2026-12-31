@@ -57,6 +57,7 @@ const flag_fresh = 4;
 const flag_deny_local = 8;
 const flag_deny_private = 16;
 const flag_deny_via_proxy = 32;
+const flag_deny_link_local = 64;
 
 const Info = extern struct {
     @"error": i32,
@@ -187,10 +188,10 @@ pub const Body = struct {
     writeFn: *const fn (body: *const Body, w: *std.Io.Writer) anyerror!void,
 };
 
-/// What a request must not connect to: `local` is loopback, the unspecified address and link-local
-/// (cloud metadata), in every written form and as IPv4 embedded in IPv6; `private` adds RFC1918,
-/// CGNAT (tailnets) and unique-local ranges.
-pub const Deny = enum { none, local, private };
+/// What a request must not connect to, in every written form and as IPv4 embedded in IPv6:
+/// `link_local` is link-local (cloud metadata); `local` adds loopback and the unspecified address;
+/// `private` adds RFC1918, CGNAT (tailnets) and unique-local ranges.
+pub const Deny = enum { none, link_local, local, private };
 
 /// A failure's message, as far as 256 bytes of it go.
 pub const Why = struct {
@@ -390,6 +391,7 @@ const Live = struct {
         if (opts.fresh) flags |= flag_fresh;
         switch (opts.deny) {
             .none => {},
+            .link_local => flags |= flag_deny_link_local,
             .local => flags |= flag_deny_local,
             .private => flags |= flag_deny_local | flag_deny_private,
         }
@@ -1197,7 +1199,12 @@ test "fetch with deny: loopback in any written form is not connected to, and not
     }
     // Without it the same request is answered (the flag is per request).
     const ok = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/blob/10", .{server.port});
-    try std.testing.expectEqual(std.http.Status.ok, (try fetch(arena, io, .{ .url = ok })).status);
+    for ([_]Deny{ .none, .link_local }) |deny|
+        try std.testing.expectEqual(std.http.Status.ok, (try fetch(arena, io, .{ .url = ok, .deny = deny })).status);
+    for ([_]Deny{ .link_local, .local, .private }) |deny| {
+        const r = fetch(arena, io, .{ .url = "http://169.254.169.254/", .deny = deny, .deadline = .fromSeconds(10) });
+        try std.testing.expectError(error.AddressRefused, r);
+    }
 }
 
 test "fetch with no deadline waits as long as it is let, and a cancel ends it at once" {

@@ -249,6 +249,15 @@ pub const Client = struct {
     /// environment's proxy resolves goes through it: its egress policy is the operator's.
     deny: net_client.Deny = .none,
 
+    fn refusedAddress(c: *Client, what: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(c.arena, "{f}: {s} is on a loopback, link-local or unspecified " ++
+            "address, or redirects to one, which this runner does not reach for a job{s}", .{
+            c.ref,
+            what,
+            if (c.deny == .local) " (RUNNER_NATIVE_REGISTRY_LOOPBACK=true allows loopback)" else "",
+        });
+    }
+
     const Access = enum { pull, push, login };
 
     pub const Manifest = struct {
@@ -335,7 +344,7 @@ pub const Client = struct {
     /// no stored image stands in for.
     pub fn unavailable(c: Client, e: anyerror) bool {
         switch (e) {
-            error.Canceled, error.OutOfMemory, error.TlsUnknownIssuer, error.TlsCertificateExpired, error.TlsNameMismatch, error.TlsCertificate => return false,
+            error.AddressRefused, error.Canceled, error.OutOfMemory, error.TlsUnknownIssuer, error.TlsCertificateExpired, error.TlsNameMismatch, error.TlsCertificate => return false,
             else => {},
         }
         return c.status == 0 or c.status == 429 or c.status >= 500;
@@ -617,9 +626,7 @@ pub const Client = struct {
             .deny_via_proxy = true,
         }) catch |e| {
             if (e == error.TooManyRedirects) c.why = try std.fmt.allocPrint(c.arena, "{s}: too many redirects", .{s.url});
-            if (e == error.AddressRefused) c.why = try std.fmt.allocPrint(c.arena, "{f}: {s} is on " ++
-                "a loopback, link-local or unspecified address, which this runner does not reach " ++
-                "for it", .{ c.ref, c.ref.host });
+            if (e == error.AddressRefused) c.why = try c.refusedAddress(c.ref.host);
             return e;
         };
         defer stream.close();
@@ -779,6 +786,10 @@ pub const Client = struct {
         }) catch |e| {
             // A cancel is the job's, not the token service's refusal: it is returned as it is.
             if (e == error.OutOfMemory or e == error.Canceled) return e;
+            if (e == error.AddressRefused) {
+                c.why = try c.refusedAddress("its token service");
+                return e;
+            }
             c.why = try std.fmt.allocPrint(c.arena, "{f}: the token service: {s}", .{ c.ref, @errorName(e) });
             return error.Unauthorized;
         };
@@ -1544,6 +1555,22 @@ test "native oci push: a registry on a denied address is never connected to, and
     try testing.expect(std.mem.indexOf(u8, c.why, "is on a loopback, link-local or unspecified address") != null);
     try testing.expectEqual(@as(u32, 0), server.blob_heads.load(.acquire));
     try testing.expectEqual(@as(u32, 0), server.sessions.load(.acquire));
+}
+
+test "native oci: a token service on a denied address is never asked, and the error says it is the one" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var server: testregistry.PushRegistry = .{ .private = true };
+    try server.start();
+    defer server.stop();
+    var c = try pushClient(arena, &server, "test/app:v1", null);
+    c.access = .pull;
+    c.deny = .local;
+    const realm = try std.fmt.allocPrint(arena, "Bearer realm=\"http://127.0.0.1:{d}/token\"", .{server.port});
+    try testing.expectError(error.AddressRefused, c.answer(realm));
+    try testing.expect(std.mem.indexOf(u8, c.why, "its token service is on a loopback") != null);
+    try testing.expectEqual(@as(u32, 0), server.tokens.load(.acquire));
 }
 
 test "native oci push: a registry's refusal is reported with its code and message" {

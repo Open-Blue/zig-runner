@@ -213,6 +213,9 @@ pub const Config = struct {
     /// unique-local): off by default, as loopback and link-local (cloud metadata) always are refused
     /// (`RUNNER_NATIVE_ADD_ALLOW_PRIVATE`, `Backend.Config.add_allow_private`).
     native_add_allow_private: bool = false,
+    /// On a root runner, the images and registries a job names may be on the machine's own
+    /// loopback (`RUNNER_NATIVE_REGISTRY_LOOPBACK`, `Backend.deniedToJob`).
+    native_registry_loopback: bool = false,
     /// An `ADD <url>` by name may go through `HTTP(S)_PROXY`, which resolves the name itself, so
     /// the runner cannot check its address: off, such an ADD fails (`RUNNER_NATIVE_ADD_VIA_PROXY`
     /// trusts the proxy's own egress policy).
@@ -801,6 +804,7 @@ pub const Config = struct {
         if (environ.get("RUNNER_NATIVE_DEFER_SYNC")) |v| c.native_defer_sync = try boolean(v);
         if (environ.get("RUNNER_NATIVE_SETTLE_WINDOW_MS")) |v| c.native_settle_window_ms = try num(u32, v);
         if (environ.get("RUNNER_NATIVE_ADD_ALLOW_PRIVATE")) |v| c.native_add_allow_private = try boolean(v);
+        if (environ.get("RUNNER_NATIVE_REGISTRY_LOOPBACK")) |v| c.native_registry_loopback = try boolean(v);
         if (environ.get("RUNNER_NATIVE_ADD_VIA_PROXY")) |v| c.native_add_via_proxy = try boolean(v);
         if (environ.get("RUNNER_NATIVE_SUBID_BASE")) |v| c.native_subid_base = try num(u32, v);
         if (environ.get("RUNNER_NATIVE_IDMAPPED_UPPER")) |v| c.native_idmapped_upper = try boolean(v);
@@ -939,6 +943,7 @@ pub const Config = struct {
         else if (eq(key, "native-defer-sync")) c.native_defer_sync = try boolean(val) //
         else if (eq(key, "native-settle-window-ms")) c.native_settle_window_ms = try num(u32, val) //
         else if (eq(key, "native-add-allow-private")) c.native_add_allow_private = try boolean(val) //
+        else if (eq(key, "native-registry-loopback")) c.native_registry_loopback = try boolean(val) //
         else if (eq(key, "native-add-via-proxy")) c.native_add_via_proxy = try boolean(val) //
         else if (eq(key, "native-subid-base")) c.native_subid_base = try num(u32, val) //
         else if (eq(key, "native-idmapped-upper")) c.native_idmapped_upper = try boolean(val) //
@@ -1584,6 +1589,11 @@ test "the native subnet and ids: defaults, and values that are refused" {
     try env.put("RUNNER_NATIVE_ADD_ALLOW_PRIVATE", "1");
     try std.testing.expect((try Config.load(&env, &.{"runner"})).native_add_allow_private);
     _ = env.swapRemove("RUNNER_NATIVE_ADD_ALLOW_PRIVATE");
+    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).native_registry_loopback);
+    try std.testing.expect((try Config.load(&env, &.{ "runner", "--native-registry-loopback=true" })).native_registry_loopback);
+    try env.put("RUNNER_NATIVE_REGISTRY_LOOPBACK", "1");
+    try std.testing.expect((try Config.load(&env, &.{"runner"})).native_registry_loopback);
+    _ = env.swapRemove("RUNNER_NATIVE_REGISTRY_LOOPBACK");
     // The Docker API for untrusted jobs: off unless the operator says so, by either way.
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).native_docker_api_untrusted);
     try std.testing.expect((try Config.load(&env, &.{ "runner", "--native-docker-api-untrusted=true" })).native_docker_api_untrusted);

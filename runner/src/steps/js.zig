@@ -60,7 +60,7 @@ fn runtimeFiles(x: *Exec, rt: RuntimeSource, msg: *[]const u8) !?std.json.Value 
     const arena = x.arena;
     const b = x.native;
     // The runtime's image, pulled (or from the tests' images directory).
-    const img = switch (try docker_action.find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, rt.image, b.image_tag_ttl_s, &b.held)) {
+    const img = switch (try docker_action.find(arena, b.gpa, b.io, b.images_dir, b.store_cfg.root, rt.image, .none, b.image_tag_ttl_s, &b.held)) {
         .image => |i| i,
         .missing => |why| {
             msg.* = why;

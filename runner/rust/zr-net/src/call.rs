@@ -71,6 +71,8 @@ pub const FLAG_DENY_LOCAL: u32 = 8;
 pub const FLAG_DENY_PRIVATE: u32 = 16;
 /// With a deny flag: a name may go through a proxy (the operator trusts the proxy's egress policy).
 pub const FLAG_DENY_VIA_PROXY: u32 = 32;
+/// Never connect to link-local addresses (cloud metadata); loopback is allowed.
+pub const FLAG_DENY_LINK_LOCAL: u32 = 64;
 
 /// What a finished call reports.
 #[repr(C)]
@@ -241,7 +243,7 @@ pub unsafe extern "C" fn zr_net_call_start(c: *mut Arc<Client>, spec: *const Req
         read_idle: (s.read_idle_ms != 0).then(|| Duration::from_millis(s.read_idle_ms as u64)),
         fresh: s.flags & FLAG_FRESH != 0,
         deny: {
-            let d = Deny::bits((if s.flags & FLAG_DENY_LOCAL != 0 { Deny::LOCAL.bits } else { 0 }) | (if s.flags & FLAG_DENY_PRIVATE != 0 { Deny::PRIVATE } else { 0 }) | (if s.flags & FLAG_DENY_VIA_PROXY != 0 { Deny::VIA_PROXY } else { 0 }));
+            let d = Deny::bits((if s.flags & FLAG_DENY_LOCAL != 0 { Deny::LOCAL.bits } else { 0 }) | (if s.flags & FLAG_DENY_LINK_LOCAL != 0 { Deny::LINK_LOCAL } else { 0 }) | (if s.flags & FLAG_DENY_PRIVATE != 0 { Deny::PRIVATE } else { 0 }) | (if s.flags & FLAG_DENY_VIA_PROXY != 0 { Deny::VIA_PROXY } else { 0 }));
             let text = bytes(s.deny_ranges, s.deny_ranges_len);
             if text.is_empty() {
                 d
