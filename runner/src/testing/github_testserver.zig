@@ -425,6 +425,10 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nkept") catch {};
         out.flush() catch {};
         return if (std.mem.eql(u8, path, "/keep")) .hold else .close;
+    } else if (std.mem.eql(u8, path, "/stalled")) {
+        out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf") catch return .close;
+        out.flush() catch return .close;
+        return .hold;
     } else if (std.mem.eql(u8, path, "/repos/o/r/installation") or
         std.mem.eql(u8, path, "/orgs/acme/installation"))
     {
