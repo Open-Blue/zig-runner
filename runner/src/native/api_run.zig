@@ -336,7 +336,7 @@ pub const Runs = struct {
             .docker = .{ .stderr = fifo, .tty = cfg.tty, .rows = cfg.rows, .cols = cfg.cols },
         };
         // `-p 8080:8888`: the job's 8080 relayed to the container's 8888, for as long as it runs.
-        if (table.relayedElsewhere(c)) |port|
+        if (table.takePorts(c)) |port|
             return try std.fmt.allocPrint(a, "driver failed programming external connectivity on endpoint {s}: " ++
                 "Bind for 0.0.0.0:{d} failed: port is already allocated", .{ try table.nameOf(a, c), port });
         switch (try x.relayPorts(b, ra, cfg.ports)) {
