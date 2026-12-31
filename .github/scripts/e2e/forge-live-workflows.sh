@@ -94,20 +94,21 @@ EOF
 	replay)
 		cat <<'EOF'
 name: replay
-on:
-  workflow_dispatch:
-    inputs:
-      again: {type: string, default: "no"}
+on: workflow_dispatch
 jobs:
   j:
     runs-on: live
     steps:
-      - run: date +%s%N > stamp
+      - run: date -u +%F-%s%N > stamp
       - uses: https://github.com/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with: {path: earlier, key: replay-none, restore-keys: replay-}
       - run: |
-          echo "again: ${{ inputs.again }}; stamp $(cat stamp), earlier $(cat earlier || true)"
-          test "${{ inputs.again }}" = no || cmp stamp earlier
+          echo "attempt ${{ github.run_attempt }}; stamp $(cat stamp), earlier $(cat earlier || true)"
+          if [ "${{ github.run_attempt }}" = 1 ]; then
+            if cmp stamp earlier; then exit 1; fi
+          else
+            cmp stamp earlier || [ "$(cut -c1-10 earlier)" != "$(date -u +%F)" ]
+          fi
           cp stamp earlier
       - uses: https://github.com/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with: {path: earlier, key: "replay-${{ github.run_id }}"}
