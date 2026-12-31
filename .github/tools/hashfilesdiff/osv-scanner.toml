@@ -14,3 +14,9 @@ reason = "Test-only reference (hashfiles-diff.sh) that must match @actions/glob 
 [[IgnoredVulns]]
 id = "GHSA-c859-jr93-m5j4"
 reason = "Not reachable: neither reference.mjs nor @actions/glob 0.7.0 calls minimatch.escape(); test-only reference that must match @actions/glob 0.7.0's minimatch, never shipped"
+
+# A slow regular expression in @actions/glob's own globEscape() (CVE-2025-5890), which escapes the
+# working and home directories' paths. No release fixes it.
+[[IgnoredVulns]]
+id = "GHSA-2gwh-2hvc-7qgh"
+reason = "Test-only reference (hashfiles-diff.sh) that must stay @actions/glob 0.7.0, as in GitHub's runner; it escapes only the paths of the project's own CI, never shipped"
