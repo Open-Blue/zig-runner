@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Fixed
+body: 'The idle power-off (`zig-runner-idle-poweroff.conf`) waits for the other runners on the machine. Before, it could cut off their jobs.'
+time: 2026-12-31T12:00:01-05:00
+custom:
+    PR: "1044"

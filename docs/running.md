@@ -214,13 +214,19 @@ user in `/etc/subuid` and `/etc/subgid`. The check's `services` line says what i
 
 A virtual machine can sleep while no job waits. **In the machine,** `RUNNER_IDLE_EXIT=15m` stops the
 runner after 15 minutes without a job, with exit code 6. A systemd drop-in then powers the machine
-off, after that code only:
+off, after that code only. For the runners made by `setup`:
 
 ```sh
 sudo install -D -m 0644 deploy/zig-runner-idle-poweroff.conf \
-  /etc/systemd/system/zig-runner.service.d/idle-poweroff.conf
-sudo systemctl daemon-reload && sudo systemctl restart zig-runner
+  /etc/systemd/system/zig-runner@.service.d/idle-poweroff.conf
+sudo systemctl daemon-reload && sudo systemctl restart 'zig-runner@*'
 ```
+
+For one installed by hand, the folder is `zig-runner.service.d` and the service `zig-runner`.
+
+With several runners on the machine, set `RUNNER_IDLE_EXIT` for each: the last one to go idle powers
+it off. One that went idle before stays stopped until the machine starts again, so its jobs wait
+until then.
 
 **On its host,** `zig-runner scale` watches the queue and runs a command when a job waits. Each rule
 says which labels start which machine:
