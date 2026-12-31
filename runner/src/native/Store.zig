@@ -3141,6 +3141,48 @@ fn copyEntry(arena: Allocator, io: std.Io, src: linux.fd_t, n: Node, out: linux.
     }
 }
 
+/// The layer directory `src` copied to the new directory `out`, the same but for its times, which are
+/// now, as if its files were just written: a replayed checkout's. Git's packs and what is no file
+/// (a whiteout) are hard links.
+pub fn copyAsNew(arena: Allocator, io: std.Io, src: []const u8, out: []const u8) !void {
+    if (linux.errno(linux.mkdir(try arena.dupeSentinel(u8, out, 0), 0o700)) != .SUCCESS) return error.MakeDir;
+    const s = try openRoot(arena, src);
+    defer _ = linux.close(s);
+    const o = try openRoot(arena, out);
+    defer _ = linux.close(o);
+    try copyNewIn(arena, io, s, o, false, 0);
+}
+
+fn copyNewIn(arena: Allocator, io: std.Io, src: linux.fd_t, out: linux.fd_t, in_git: bool, depth: u32) !void {
+    if (depth > max_depth) return error.TooDeep;
+    for (try listDir(arena, io, src)) |n| {
+        switch (n.kind()) {
+            linux.S.IFDIR => {
+                if (linux.errno(linux.mkdirat(out, n.name, 0o700)) != .SUCCESS) return error.MakeDir;
+                const s = try openDirAt(src, n.name);
+                defer _ = linux.close(s);
+                const o = try openDirAt(out, n.name);
+                defer _ = linux.close(o);
+                try copyNewIn(arena, io, s, o, in_git or std.mem.eql(u8, n.name, ".git"), depth + 1);
+            },
+            linux.S.IFREG, linux.S.IFLNK => if (in_git and gitPack(n.name))
+                try linkEntry(src, n.name, out)
+            else {
+                try copyEntry(arena, io, src, n, out, n.name, depth);
+                if (linux.errno(linux.utimensat(out, n.name, null, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) return error.SetTime;
+            },
+            else => try linkEntry(src, n.name, out),
+        }
+    }
+    try copyDirMeta(arena, src, out);
+    if (linux.errno(linux.utimensat(out, null, null, 0)) != .SUCCESS) return error.SetTime;
+}
+
+fn gitPack(name: []const u8) bool {
+    for ([_][]const u8{ ".pack", ".idx", ".rev" }) |end| if (std.mem.endsWith(u8, name, end)) return true;
+    return false;
+}
+
 fn mtimes(st: linux.Statx) [2]linux.timespec {
     const t: linux.timespec = .{
         .sec = std.math.cast(isize, st.mtime.sec) orelse 0,
@@ -3443,6 +3485,36 @@ test "native store: a tree's digest: the same tree anywhere digests alike; conte
     _ = linux.utimensat(linux.AT.FDCWD, one, &t, 0);
     try std.testing.expect(!std.mem.eql(u8, &mx, &try treeDigest(arena, io, x, .metadata, .host)));
     try std.testing.expectEqualSlices(u8, &dx, &try treeDigest(arena, io, x, .content, .host));
+}
+
+test "native store: a copy as new has the same tree with the time it is now, git's packs and whiteouts linked" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const made = try std.process.run(arena, io, .{ .argv = &.{
+        "sh", "-c",
+        try std.fmt.allocPrint(arena,
+            \\set -e; cd '{s}'; mkdir -p l/ws/.git/pack l/ws/sub; cd l/ws; echo a > file; chmod 755 file
+            \\echo p > .git/pack/x.pack; echo h > .git/HEAD; echo u > x.pack; ln -s file link; mknod gone c 0 0 || true
+            \\find . -exec touch -h -d @946684800 {{}} +
+        , .{root}),
+    } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, made.term);
+    try copyAsNew(arena, io, try std.fmt.allocPrint(arena, "{s}/l", .{root}), try std.fmt.allocPrint(arena, "{s}/out", .{root}));
+    const same = try std.process.run(arena, io, .{ .argv = &.{
+        "sh", "-c",
+        try std.fmt.allocPrint(arena,
+            \\cd '{s}'; for d in l out; do (cd $d; find . -printf '%P %y %m %U:%G %l\n' | sort; find . -type f | sort | xargs cat) > $d.txt; done
+            \\cmp l.txt out.txt && find out ! -newermt 2010-01-01 | sort | grep -v gone; [ ! -e l/ws/gone ] || test out/ws/gone -ef l/ws/gone
+        , .{root}),
+    } });
+    try std.testing.expectEqualStrings("", same.stderr);
+    try std.testing.expectEqualStrings("out/ws/.git/pack/x.pack\n", same.stdout);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, same.term);
 }
 
 test "native store: flattening layers: later entries win, whiteouts are kept, opaque directories hide" {

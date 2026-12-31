@@ -150,8 +150,9 @@ pub fn instanceSource(arena: Allocator, server_url: []const u8, repo: []const u8
 }
 
 /// The step that extracts the archive into `mount`: `tar` as it is in busybox and GNU alike (the
-/// top directory GitHub adds stripped, owners not applied), the modes git's checkout gives and the
-/// files given the checkout's fixed time (`checkout.mtime`).
+/// top directory GitHub adds stripped, owners not applied), with the modes and the times git's checkout
+/// gives: a file that kept the archive's time, the commit's, would be older than what an earlier job
+/// built (`Backend.ownCheckout`).
 pub fn extractScript(arena: Allocator, mount: []const u8) ![]const u8 {
     return extractScriptFrom(arena, mount, bind_at);
 }
@@ -168,10 +169,10 @@ fn extractScriptFrom(arena: Allocator, mount: []const u8, from: []const u8) ![]c
     // A directory the archive stores with no owner access (mode 000) is made enterable first, one
     // `chmod` at a time: `find` runs it before it reads the directory, where the batched `+` forms
     // below run after the walk, which a non-root job user cannot make through one. In an image with
-    // no `find` (`checkout.stamp_script`), `chmod -R` does it: it too changes a directory before it
+    // no `find` (findutils is not in rockylinux:8), `chmod -R` does it: it too changes a directory before it
     // reads it, and `X` is the executables' and directories'.
     try w.writer.writeAll(@embedFile("../embedded/tarball-modes.sh"));
-    try w.writer.writeAll(checkout.stamp_script);
+    try w.writer.writeAll(@embedFile("../embedded/tarball-times.sh"));
     return w.written();
 }
 
@@ -513,7 +514,7 @@ test "sources: the API's tarball for a checkout, the web archive for an action, 
     try std.testing.expect(s.token == null);
 }
 
-test "extractScript quotes the mount and keeps the checkout's time" {
+test "extractScript quotes the mount and gives the files the time it is" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -521,7 +522,7 @@ test "extractScript quotes the mount and keeps the checkout's time" {
     try std.testing.expect(std.mem.indexOf(u8, s, "mkdir -p '/home/runner/work/it'\\''s/repo'") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "tar -xzf /tmp/zig-runner-source/source.tar.gz --strip-components=1 -o") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "chmod 644") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "@946684800") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "touch -h") != null);
 }
 
 test "paxCommit reads the commit from a pax global header and nothing else" {
@@ -1013,11 +1014,11 @@ test "extraction makes a mode 000 directory usable by the job's user" {
 }
 
 /// The listing a job prints of its workspace, for comparing a tree from git with one from a tarball:
-/// every path but `.git` with its type, mode, size and mtime, and the files' hashes. A directory's
+/// every path but `.git` with its type, mode and size, and the files' hashes. A directory's
 /// size is the file system's, not its tree's: on tmpfs it counts the entries, so git's root, with
 /// its `.git` beside the rest, is 20 more than the tarball's; on ext4 both are 4096. So none.
-const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -type d -printf '%P|%y|%m|-|%T@\\n' " ++
-    "-o -printf '%P|%y|%m|%s|%T@\\n' | sort; " ++
+const tree_listing = "echo BEGIN-LIST''ING; find . -path ./.git -prune -o -type d -printf '%P|%y|%m|-\\n' " ++
+    "-o -printf '%P|%y|%m|%s\\n' | sort; " ++
     "find . -path ./.git -prune -o -type f -exec sha256sum {} + | sort -k2; readlink link; echo END-LIST''ING";
 
 fn expectSucceeded(res: job_steps.Result, text: []const u8, steps: usize) !void {
@@ -1041,7 +1042,8 @@ test "an archive extracted in an image with no find has the same tree, modes and
         \\set -e; cd '{s}'; mkdir -p top/sub/deep top/.hidden top/..odd top/empty top/locked/in "top/a b" dl bin
         \\echo x > top/run.sh; chmod 775 top/run.sh; echo y > top/plain; chmod 664 top/plain
         \\for f in sub/deep/f .hidden/f ..odd/f "a b/c d" ./-dash .dot locked/in/f; do echo z > "top/$f"; done
-        \\ln -s plain top/link; ln -s sub top/dirlink; ln -s nowhere top/broken; chmod 000 top/locked
+        \\ln -s plain top/link; ln -s sub top/dirlink; ln -s nowhere top/broken
+        \\find top -exec touch -h -d @946684800 {{}} +; chmod 000 top/locked
         \\tar -czf dl/source.tar.gz top 2>/dev/null || [ "$(id -u)" != 0 ]; chmod 755 top/locked
         \\for t in sh tar gzip mkdir chmod touch; do ln -s "$(command -v $t)" bin/$t; done
     , .{root});
@@ -1055,11 +1057,11 @@ test "an archive extracted in an image with no find has the same tree, modes and
         errdefer std.debug.print("{s}{s}\n", .{ ran.stdout, ran.stderr });
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, ran.term);
         try std.testing.expectEqualStrings("", ran.stderr);
-        const ls = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", try std.fmt.allocPrint(arena, "cd '{s}/{s}' && find . -printf '%P|%y|%m|%T@|%l\\n' | LC_ALL=C sort", .{ root, name }) } });
+        const ls = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", try std.fmt.allocPrint(arena, "cd '{s}/{s}' && find . -newermt 2010-01-01 -printf '%P|%y|%m|%l\\n' | LC_ALL=C sort", .{ root, name }) } });
         l.* = ls.stdout;
     }
     try std.testing.expectEqualStrings(listed[0], listed[1]);
-    for ([_][]const u8{ "run.sh|f|755|946684800.", "plain|f|644|946684800.", "broken|l|777|946684800.", "..odd/f|f|644|946684800." }) |want|
+    for ([_][]const u8{ "run.sh|f|755|", "plain|f|644|", "broken|l|777|nowhere", "..odd/f|f|644|", "empty|d|755|" }) |want|
         try std.testing.expect(std.mem.indexOf(u8, listed[1], want) != null);
     try std.testing.expect(std.mem.indexOf(u8, listed[1], "*") == null);
 }
@@ -1130,7 +1132,7 @@ fn tarballMatchesGit(hash: []const u8) !void {
         std.debug.print("git's tree:\n{s}\nthe tarball's:\n{s}\n", .{ want, got });
         return error.TestUnexpectedResult;
     }
-    if (std.mem.indexOf(u8, got, "946684800") == null or std.mem.indexOf(u8, got, "run.sh|f|755|") == null) {
+    if (std.mem.indexOf(u8, got, "run.sh|f|755|") == null) {
         std.debug.print("the listing:\n{s}\n", .{got});
         return error.TestUnexpectedResult;
     }

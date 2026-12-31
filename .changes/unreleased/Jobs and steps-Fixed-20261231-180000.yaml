@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: Checked-out files have the time of the checkout, as on GitHub. They were dated 2000, so cargo or make with a kept or restored build could take changed code for built.
+time: 2026-12-31T18:00:00.000000-05:00
+custom:
+    PR: "1071"

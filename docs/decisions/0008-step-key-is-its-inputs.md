@@ -46,6 +46,11 @@ chose to lose them and never replay wrongly.
 
 - Anything new that a step can see goes into the key, or the job turns the step cache off, as jobs
   with devices, named volumes or host paths do. What is inside a cache volume is in no key.
+- A replayed checkout is copied for the job, with the time it is now. Cargo and make build a file
+  again only if it is newer than what they built, and a cache may hold what another commit built
+  since. A job does not take the kept cargo `target/` over a replayed step, for the same reason. One
+  case is left: a replayed step that writes sources, and a cache action after it that restores what
+  a later commit built from others.
 - File times are not in the digest, as an action writes its files anew in every run.
 - Gitea and Forgejo do not tell a job what its token may do, so there the exception never holds.
 - Raise `store_format` in [Store.zig](../../runner/src/native/Store.zig) when a layer or its record

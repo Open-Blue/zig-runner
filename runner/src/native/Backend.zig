@@ -363,6 +363,8 @@ runner_env: std.ArrayList(job_mod.EnvVar) = .empty,
 /// (`takeCargoTargets`), and its target directories go back at its end. A job whose every step
 /// replayed leaves its slot as it found it.
 cargo_ran: bool = false,
+/// A step of this job was replayed from the store.
+step_replayed: bool = false,
 /// How many layers the job had when it looked: those after are the steps that ran.
 cargo_from: usize = 0,
 /// The next step published is filled with the cargo layer's directories (`fillCargoTargets`).
@@ -2717,6 +2719,7 @@ pub fn execScript(
             };
             const out = try x.collect(num, data);
             x.loadPendingMatchers(num);
+            b.step_replayed = true;
             return out;
         }
         // The first step that runs rather than replays: the build has to run, so the job takes
@@ -2725,7 +2728,10 @@ pub fn execScript(
         if (!hook and !b.cargo_ran and b.cargo_ws.len > 0) {
             b.cargo_ran = true;
             b.cargo_from = b.layers.items.len;
-            if (try b.takeCargoTargets()) |line| x.sh.append(num, line);
+            // Not over a replayed step: its files may be older than what another job built since.
+            if (!b.step_replayed) {
+                if (try b.takeCargoTargets()) |line| x.sh.append(num, line);
+            }
             b.cargo_fill = b.cargo_layer != null;
         }
 
@@ -3925,8 +3931,7 @@ pub const host_id = "host:";
 
 /// The built-in checkout on this backend: the repository fetched by git in the job's image, as
 /// actions/checkout fetches it: the commit checked out with its `.git` and no refs (the step's
-/// script adds them, `checkout.refCommands`) and every file at `checkout.mtime`, so the tree is
-/// the same for a commit every time. Its output is not the step's: on failure the step says why.
+/// script adds them, `checkout.refCommands`), the same tree for a commit every time. Its output is not the step's: on failure the step says why.
 pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job_steps.Fetched {
     const arena = b.arena;
     var f = try checkout.describe(arena, x.job.*, co);
@@ -3982,7 +3987,6 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         if (f.depth > 0) try w.print(" --depth={d}", .{f.depth});
         try w.print("{s}\n", .{recursive});
     }
-    try w.writeAll(checkout.stamp_script);
 
     // The job's token as GitHub expects it over HTTPS, in git's environment, never on its
     // command line.
@@ -4043,7 +4047,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
         else => return e,
     };
     defer claim.release(b.io);
-    if (claim.hit != null) {
+    if (claim.hit != null and try b.ownCheckout()) {
         f.result = .{ .dir = "native" };
         return f;
     }
@@ -4101,7 +4105,7 @@ pub fn fetchCheckout(b: *Backend, x: *Exec, co: job_mod.Checkout, num: u32) !job
             },
             else => return e,
         };
-        if (claim.hit != null) {
+        if (claim.hit != null and try b.ownCheckout()) {
             f.result = .{ .dir = "native" };
             return f;
         }
@@ -4190,7 +4194,7 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
         else => return e,
     };
     defer claim.release(b.io);
-    if (claim.hit != null) {
+    if (claim.hit != null and try b.ownCheckout()) {
         f.result = .{ .dir = "native" };
         return f;
     }
@@ -4217,7 +4221,7 @@ fn fetchCheckoutTarball(b: *Backend, x: *Exec, co: job_mod.Checkout, f_in: job_s
                         },
                         else => return e,
                     };
-                    if (claim.hit != null) {
+                    if (claim.hit != null and try b.ownCheckout()) {
                         f.result = .{ .dir = "native" };
                         break;
                     }
@@ -5418,6 +5422,26 @@ fn claimKey(
 fn dropReplayed(b: *Backend) void {
     _ = b.layers.pop();
     _ = b.chain.pop();
+}
+
+/// The checkout `claimKey` just took from the store, copied for this job with the time it is now, as
+/// a checkout that ran leaves it. Cargo, make and others build a file again only if it is newer than
+/// what they built, and a cache may hold what another commit's job built since this one was stored.
+/// False when it could not be copied: it is off the stack, and the checkout is to run.
+fn ownCheckout(b: *Backend) !bool {
+    const top = &b.layers.items[b.layers.items.len - 1];
+    const name = try b.layerName('c');
+    const out = try std.fmt.allocPrint(b.arena, "{s}/{s}", .{ b.dir, name });
+    Store.copyAsNew(b.arena, b.io, top.path, out) catch |e| {
+        Store.removeTree(b.arena, b.io, out);
+        if (e == error.Canceled) return e;
+        logfmt.warn("checkout_not_replayed", "err={t}", .{e});
+        b.dropReplayed();
+        return false;
+    };
+    top.name = name;
+    top.path = out;
+    return true;
 }
 
 /// What to tell the job once a deferred layer's sync failed mid-job: the steps after it ran over a
@@ -8079,7 +8103,7 @@ fn expectReason(part: []const u8, why: ?[]const u8) !void {
     }
 }
 
-test "the native checkout: the commit, its .git, and the checkout's fixed time" {
+test "the native checkout: the commit, its .git, and the time it is" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -8106,7 +8130,7 @@ test "the native checkout: the commit, its .git, and the checkout's fixed time" 
     var co = testStep("");
     co.name = "checkout";
     co.action = .{ .checkout = &.{.{ .name = "ref", .value = .{ .lit = "main" } }} };
-    const check = testStep("cat file; stat -c %Y file; git log -1 --format=%s; " ++
+    const check = testStep("cat file; test $(($(date +%s) - $(stat -c %Y file))) -lt 3600 && echo of-now; git log -1 --format=%s; " ++
         "git rev-parse --abbrev-ref HEAD; git config remote.origin.url");
     var job = testJob(&.{ co, check });
     job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{root});
@@ -8136,7 +8160,7 @@ test "the native checkout: the commit, its .git, and the checkout's fixed time" 
         "Ref: main",
         "HEAD is detached at origin/main",
         "from-the-repo",
-        "946684800",
+        "stdout] of-now",
         "first",
         // `checkout.refCommands` gave it the ref, as actions/checkout leaves it.
         "HEAD",
@@ -8218,8 +8242,7 @@ test "the native checkout's submodules: `true` the first level, `recursive` all,
             .{ .name = "submodules", .value = .{ .lit = v } },
         } else &.{} };
         const check = testStep("echo r=$(cat in-r) sub=$(test -f sub/in-sub && echo yes || " ++
-            "echo no) deep=$(test -f sub/deep/in-deep && echo yes || echo no); " ++
-            "echo mtime=$(stat -c %Y in-r)");
+            "echo no) deep=$(test -f sub/deep/in-deep && echo yes || echo no)");
         var job = testJob(&.{ co, check });
         job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{repos.root});
         job.github.sha = repos.sha;
@@ -14426,6 +14449,57 @@ test "native cache volumes: another job's set-up never takes Zig's local cache f
     try expectLines(job_a.text, &.{"stdout] ran-own-build"});
     try std.testing.expect(std.mem.indexOf(u8, job_a.text, "stdout] own-build-gone") == null);
     try std.testing.expect(std.mem.indexOf(u8, job_a.text, "stdout] no-go") == null);
+}
+
+/// Cargo's rule for what to build again, for the test below: a source newer than the last output.
+const cargo_by_time = "cargo() {\n" ++
+    "  mkdir -p target && echo t > target/CACHEDIR.TAG && echo '{}' > target/.rustc_info.json\n" ++
+    "  for f in file gen; do if [ ! -f target/$f.o ] || [ -n \"$(find $f -newer target/$f.o)\" ]; then\n" ++
+    "    cat $f > target/$f.o; fi; done\n" ++
+    "  echo app=$(cat target/file.o target/gen.o)=\n" ++
+    "}\ncargo\n";
+
+test "native cargo target cache: what another commit's job built is older than this one's checkout, fetched or replayed, and is not used under replayed steps" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var c = try cachedConfig(arena, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const made = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", try std.fmt.allocPrint(arena, "set -e; cd '{s}'; " ++
+        "git init -q --bare o/r.git; git init -q src; cd src; for v in one two; do echo $v > file; git add file; " ++
+        "git -c user.name=t -c user.email=t@t commit -q -m $v; git rev-parse HEAD; done; " ++
+        "git push -q ../o/r.git HEAD:refs/heads/main", .{root}) } }) catch return skip(false, "git is not installed");
+    if (made.term != .exited or made.term.exited != 0) return skip(false, "git could not make a repository");
+    try tmp.dir.createDirPath(io, try std.fmt.allocPrint(arena, "rootfs/{s}", .{root}));
+    c.cfg.binds = try std.mem.concat(arena, sandbox.Spec.Bind, &.{ c.cfg.binds, &.{.{ .host = root, .at = root }} });
+    const caches: volumes.Options = .{ .package_caches = true, .trusted = true, .cargo_target_cache = true };
+    const Run = struct { id: []const u8, commit: usize, gen: []const u8, want: []const u8, took: bool = true };
+    for ([_]Run{
+        .{ .id = "1", .commit = 0, .gen = "g1", .want = "app=one g1=", .took = false },
+        .{ .id = "2", .commit = 1, .gen = "g1", .want = "app=two g1=" },
+        // Its checkout is replayed, and was first made before the other commit's build.
+        .{ .id = "3", .commit = 0, .gen = "g1", .want = "app=one g1=" },
+        .{ .id = "4", .commit = 0, .gen = "g2", .want = "app=one g2=" },
+        // Run 1 again, which had found no target: its `gen` is replayed, older than what run 4 built.
+        .{ .id = "1", .commit = 0, .gen = "g1", .want = "app=one g1=", .took = false },
+    }, 0..) |r, i| {
+        var co = testStep("");
+        co.name = "checkout";
+        co.action = .{ .checkout = &.{.{ .name = "ref", .value = .{ .lit = made.stdout[r.commit * 41 ..][0..40] } }} };
+        const gen = testStep(try std.fmt.allocPrint(arena, "echo {s} > gen", .{r.gen}));
+        const build = testStep(try std.fmt.allocPrint(arena, "# {d}\n{s}", .{ i, cargo_by_time }));
+        var job = testJob(&.{ co, gen, build });
+        job.github.server_url = try std.fmt.allocPrint(arena, "file://{s}", .{root});
+        job.github.run_id = r.id;
+        job.env = &file_repos_env;
+        const got = try runCachedJob(arena, c.cfg, job, caches, .{ .ran = try std.fmt.allocPrint(arena, "t{d}", .{i}) });
+        errdefer std.debug.print("run {d}, wanted {s}:\n{s}\n", .{ i, r.want, got.text });
+        try std.testing.expect(std.mem.indexOf(u8, got.text, r.want) != null);
+        try std.testing.expectEqual(r.took, std.mem.indexOf(u8, got.text, "Cargo target cache: target as") != null);
+    }
 }
 
 /// What cargo does to its target directory, for the cargo target cache's tests: builds `app` into
