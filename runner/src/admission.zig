@@ -348,7 +348,7 @@ pub const Admission = struct {
         if (was != a.drained(now_ms)) a.changed();
     }
 
-    /// Whether it takes no new job now: an open poll is then given up (`loop.poll`).
+    /// Whether it takes no new job now: an open poll is then given up (`loop.listen`).
     pub fn isDrained(a: *Admission) bool {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
@@ -1365,13 +1365,6 @@ pub const Gate = struct {
         a.mu.lockUncancelable(a.io);
         defer a.mu.unlock(a.io);
         const now_ms = std.Io.Clock.awake.now(a.io).toMilliseconds();
-        // Before the room: a machine with nothing running would be let through without any.
-        if (!g.warm and a.drained(now_ms)) {
-            g.forced = null;
-            if (g.claimed) a.polling -= 1;
-            g.claimed = false;
-            return .drained;
-        }
         const signal = a.signals(now_ms);
         // A runner asks beside every runner polling; the warm asks for itself alone.
         const asking = if (g.warm) 1 else a.polling + @intFromBool(!g.claimed);
@@ -1408,6 +1401,12 @@ pub const Gate = struct {
         };
         g.holding = hold != null;
         if (g.warm) return hold;
+        // After the room: a drained runner looks once more for a job (`loop.listen`), one without
+        // room does not.
+        if (hold == null and a.drained(now_ms)) {
+            g.forced = null;
+            hold = .drained;
+        }
         if (hold == null and !g.claimed) a.polling += 1;
         if (hold != null and g.claimed) a.polling -= 1;
         g.claimed = hold == null;

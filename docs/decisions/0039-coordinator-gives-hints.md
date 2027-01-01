@@ -29,8 +29,9 @@ requests for work it has open.
   in `cluster.zig` may be needed for a job to run.
 - A machine is held back only for one that takes jobs itself and is not short of room, so never two
   for each other. An idle machine that a busy one needs is let go first.
-- GitHub may still hand out a job in the moment a machine stops asking. If the whole message arrived,
-  the job runs there. If not, GitHub gives it to another runner.
+- GitHub may still hand out a job in the moment a machine stops asking, and gives it to another
+  runner only after a minute or more. So the machine asks once more, for 2 seconds and as a busy
+  runner, which GitHub gives no new job. If one comes, it was meant for this machine, and runs there.
 - A machine that says it has room but takes no job holds others back for 60 seconds at most, and
   then not again for 10 minutes.
 - A machine may be wrong about its own room. A job that has waited 60 seconds wakes another machine
