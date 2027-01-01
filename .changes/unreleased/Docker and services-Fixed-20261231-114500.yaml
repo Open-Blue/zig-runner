@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: 'Output of `docker logs`, `exec`, `attach`, `build`, `save` and `events` in a job is no longer cut short, without an error, when its reader pauses for more than 10 seconds.'
-time: 2026-12-31T11:45:00-05:00
-custom:
-    PR: "1054"

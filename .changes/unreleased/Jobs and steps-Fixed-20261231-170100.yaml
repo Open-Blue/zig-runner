@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Fixed
-body: 'On a rootless runner, a step that leaves a directory its user cannot open (`chmod 000`) no longer stops the rest of the job from being cached.'
-time: 2026-12-31T17:01:00.00000-05:00
-custom:
-    PR: "1060"

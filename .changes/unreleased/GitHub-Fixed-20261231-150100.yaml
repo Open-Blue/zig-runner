@@ -1,6 +1,0 @@
-component: GitHub
-kind: Fixed
-body: 'A runner with a GitHub App that starts while GitHub or the network is down waits for it. It used to stop for good after half a minute.'
-time: 2026-12-31T15:01:00-05:00
-custom:
-    PR: "1058"

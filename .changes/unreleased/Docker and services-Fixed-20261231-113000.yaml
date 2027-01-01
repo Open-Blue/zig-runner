@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: "A job container's new named volume whose filling from the image was cut off, by a crash or a killed runner, is filled again instead of used half full."
-time: 2026-12-31T11:30:00-05:00
-custom:
-    PR: "1056"

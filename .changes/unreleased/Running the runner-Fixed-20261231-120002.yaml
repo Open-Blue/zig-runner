@@ -1,6 +1,0 @@
-component: Running the runner
-kind: Fixed
-body: 'Docker Compose installs the newest release. It was held at an image from November 13.'
-time: 2026-12-31T12:00:02-05:00
-custom:
-    PR: "1044"

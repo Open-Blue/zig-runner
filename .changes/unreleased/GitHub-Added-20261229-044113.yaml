@@ -1,6 +1,0 @@
-component: GitHub
-kind: Added
-body: '`RUNNER_SCALE_SET` is no longer experimental for one repository with a token. For an organization or with a GitHub App it still is.'
-time: 2026-12-29T04:41:13.107134-05:00
-custom:
-    PR: "1028"
