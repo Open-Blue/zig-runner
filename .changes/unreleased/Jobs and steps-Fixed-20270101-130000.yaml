@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Fixed
+body: Zig's kept build cache starts empty after the update, as the old one could hold what cargo or make wrongly took for built.
+time: 2027-01-01T13:00:00.000000-05:00
+custom:
+    PR: "1073"
