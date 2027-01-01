@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# zig-valgrind.sh [TEST_FILTER...]: the tests under Valgrind.
+# zig-valgrind.sh [TEST_FILTER...]: the tests under Valgrind; ZIG_VALGRIND_PART=K/N takes every N-th, from the K-th.
 set -euo pipefail
 cd "$(dirname "$0")/../../../runner"
 
@@ -20,6 +20,20 @@ for name in "$@"; do filter+=(--test-filter "$name"); done
 zig build-exe "${modules[@]}" --name runner -femit-bin="$scratch/runner"
 zig test "${modules[@]}" "${filter[@]}" --test-no-exec -femit-bin="$scratch/test"
 require_tests "$scratch" "$scratch/test" "$@"
+part=${ZIG_VALGRIND_PART:-1/1}
+if [[ $part != 1/1 ]]; then
+	if [[ ! $part =~ ^[1-9]/[1-9]$ || ${part%/*} > ${part#*/} ]]; then
+		echo "::error::ZIG_VALGRIND_PART is K/N, not '$part'"
+		exit 2
+	fi
+	"$scratch/test_shards" --names "$scratch/test" >"$scratch/all"
+	mapfile -t mine < <(awk -v k="${part%/*}" -v n="${part#*/}" 'NR % n == k % n' "$scratch/all")
+	filter=()
+	for name in "${mine[@]}"; do filter+=(--test-filter "$name"); done
+	zig test "${modules[@]}" "${filter[@]}" --test-no-exec -femit-bin="$scratch/test"
+	require_tests "$scratch" "$scratch/test" "${mine[@]}"
+	echo "Valgrind: part $part, ${#mine[@]} of $(wc -l <"$scratch/all") tests"
+fi
 export ZIG_RUNNER_TEST_EXE="$scratch/runner"
 
 stop="valgrind-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
