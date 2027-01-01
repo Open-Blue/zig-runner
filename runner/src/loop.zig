@@ -1871,7 +1871,7 @@ fn backoffSecs(failures: u32) u32 {
     return @min(@as(u32, 5) << shift, 300);
 }
 
-const Polled = union(enum) { poll: anyerror!broker.Response, stop: void, timeout: void };
+const Polled = union(enum) { poll: anyerror!broker.Response, stop: void, drained: void, timeout: void };
 
 /// How long a poll may go unanswered. The broker answers within about 50 s, with a message or
 /// without one; a connection that died under the poll is never answered at all. A laptop that slept
@@ -1880,21 +1880,34 @@ const Polled = union(enum) { poll: anyerror!broker.Response, stop: void, timeout
 pub const poll_timeout: std.Io.Duration = .fromSeconds(90);
 
 /// One long poll for a message (it can take about 50 s), given up as soon as a stop is requested or
-/// `timeout` passes: the poll runs next to a watcher and a timer, and whichever ends first cancels
+/// `timeout` passes, or the cluster's coordinator asks for no new job (a job handed out meanwhile
+/// would wait here): the poll runs next to watchers and a timer, and whichever ends first cancels
 /// the others (a blocked read is interrupted, and its connection is not reused). The cycle's
 /// cleanup then deletes the session and the registration.
 fn poll(c: Runner, url: []const u8, token: []const u8, timeout: std.Io.Duration) !Polled {
-    var buf: [3]Polled = undefined;
+    var buf: [4]Polled = undefined;
     var sel: std.Io.Select(Polled) = .init(c.io, &buf);
     // A task that could not start must not leave the ones that did running on `buf`.
     errdefer while (sel.cancel()) |_| {};
     try sel.concurrent(.poll, pollOnce, .{ c.arena, c.io, url, token });
     try sel.concurrent(.stop, waitForStop, .{c});
     try sel.concurrent(.timeout, waitFor, .{ c.io, timeout });
+    // A scale set's job was admitted before it was acquired.
+    if (c.jit == null) if (c.gate) |g| try sel.concurrent(.drained, waitForDrain, .{ c.io, g.pool });
     // A cancel of the poll itself is passed on, not taken for a stop: `errdefer` ends the tasks.
-    const first = try sel.await();
-    while (sel.cancel()) |_| {}
+    var first = try sel.await();
+    while (sel.cancel()) |late| first = orAnswer(first, late);
     return first;
+}
+
+/// What ended a poll; for a drain, the answer that came in the same moment, which may hold a job.
+fn orAnswer(first: Polled, late: Polled) Polled {
+    if (first != .drained or late != .poll) return first;
+    return if (late.poll) |_| late else |_| first;
+}
+
+fn waitForDrain(io: std.Io, memory: *admission.Admission) void {
+    while (!memory.isDrained()) io.sleep(.fromMilliseconds(hold_step_ms), .awake) catch return;
 }
 
 fn waitFor(io: std.Io, timeout: std.Io.Duration) void {
@@ -2195,6 +2208,7 @@ fn listen(
         const url = try broker.messageUrl(c.arena, base, sid, "Online");
         const m = switch (try poll(c, url, token.*, poll_timeout)) {
             .stop => return .stopped,
+            .drained => continue,
             .timeout => {
                 // Not a failure: the next poll goes out on a new connection. If the session did
                 // not survive what killed this one, that poll fails and the cycle starts afresh.
@@ -2874,6 +2888,46 @@ test "a stop signal ends a long poll in flight on the library, promptly, and the
     stop_signals.store(0, .release);
     const echo = try broker.request(c.arena, io, .GET, server.url(&url_buf, "127.0.0.1", "/echo"), null, .{ .token = "t", .deadline = .fromSeconds(5), .resend = .never });
     try std.testing.expectEqual(std.http.Status.ok, echo.status);
+}
+
+test "a drain ends a long poll in flight, and leaves a scale set's alone" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const io = std.testing.io;
+    var server: @import("testing/github_testserver.zig").Server = undefined;
+    try server.start();
+    defer server.stop();
+    var url_buf: [64]u8 = undefined;
+    const url = server.url(&url_buf, "127.0.0.1", "/silent");
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    var c = testRunner(a.allocator(), &log, &out.writer, &cfg);
+    var slots: [2]admission.Admission.Slot = undefined;
+    var memory: admission.Admission = .init(io, .{}, &slots);
+    var gate: admission.Gate = .{ .pool = &memory };
+    c.gate = &gate;
+    stop_signals.store(0, .release);
+    try std.testing.expect(try poll(c, url, "token", .fromMilliseconds(200)) == .timeout);
+    const Drain = struct {
+        fn soon(m: *admission.Admission) void {
+            m.io.sleep(.fromMilliseconds(100), .awake) catch return;
+            m.drainUntil(std.math.maxInt(i64));
+        }
+    };
+    var draining = try io.concurrent(Drain.soon, .{&memory});
+    defer draining.cancel(io);
+    try std.testing.expect(try poll(c, url, "token", .fromSeconds(60)) == .drained);
+    c.jit = @as(@TypeOf(c.jit.?), undefined);
+    try std.testing.expect(try poll(c, url, "token", .fromMilliseconds(200)) == .timeout);
+}
+
+test "a job that came in the moment of a drain is not thrown away" {
+    const answered: Polled = .{ .poll = .{ .status = .ok, .body = "{}" } };
+    try std.testing.expect(orAnswer(.drained, answered) == .poll);
+    try std.testing.expect(orAnswer(.drained, .{ .poll = error.Canceled }) == .drained);
+    try std.testing.expect(orAnswer(.stop, answered) == .stop);
 }
 
 test "the pool logs what it trusts once at startup, and warns when prod trusts every ref" {

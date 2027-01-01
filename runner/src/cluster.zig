@@ -1,8 +1,8 @@
 //! The cluster: a runner's pool that tells a coordinator how it is doing, and the coordinator, which
 //! is `zig-runner scale` with `SCALE_LISTEN`. The coordinator wakes one machine at a time, and only
-//! for a job that no machine awake has room for; and it tells a machine it can spare to take no new
-//! job (a drain), so that jobs pack onto fewer machines and the spared one reaches its idle exit
-//! (`RUNNER_IDLE_EXIT`).
+//! for a job that no machine awake has room for. It tells a machine to take no new job (a drain) for
+//! one of two reasons: it runs nothing and others have room, so that it reaches its idle exit
+//! (`RUNNER_IDLE_EXIT`); or a heavy job would have to wait there, and would start at once on another.
 //!
 //! Every forge's jobs still reach a runner from the forge alone: nothing here hands out a job, or
 //! can lose one. What the coordinator says is a hint that expires (`expiry_ms`): with no
@@ -42,6 +42,14 @@ const skew_ms = 30 * std.time.ms_per_s;
 const patience_ms = 60 * std.time.ms_per_s;
 /// How long a machine must have had room without a break before another is drained onto it.
 const spare_ms = 60 * std.time.ms_per_s;
+/// How long a machine that was held back for want of room takes jobs before it is again: each time
+/// costs its runners a registration.
+const steer_pause_ms = 20 * std.time.ms_per_s;
+/// How long a machine is not held back after a job waited out `patience_ms`: one that says it has
+/// room does not take jobs.
+const distrust_ms = 10 * std.time.ms_per_min;
+/// How often a pool looks whether its load changed, to say so before the next beat is due.
+const look_ms = 50;
 /// The longest message either side reads.
 const max_message = 4096;
 /// The shortest key: 32 characters, as `openssl rand -hex 32` makes 64.
@@ -55,6 +63,9 @@ const Beat = struct {
     /// for (`Admission.load`).
     jobs: u32,
     room: u32,
+    /// `Admission.Load`; 0 from a runner that does not say.
+    need_mb: u32 = 0,
+    free_mb: u32 = 0,
     /// The pool stops when it has been idle for a while (`RUNNER_IDLE_EXIT`): draining a machine
     /// that never does would spare nothing.
     idle_exit: bool,
@@ -138,6 +149,9 @@ pub const Agent = struct {
     /// The last beat's outcome, said when it changes.
     said: enum { nothing, joined, lost } = .nothing,
     draining: bool = false,
+    /// What the last beat said, and the gate's count of changes before it was read.
+    sent: admission.Admission.Load = .{ .jobs = 0, .room = 0 },
+    seen: u32 = 0,
     /// Why the last beat got no answer.
     why: net_client.Why = .{},
 
@@ -153,17 +167,35 @@ pub const Agent = struct {
                 // The last hint runs out by itself.
                 else => a.lost(e),
             }
-            a.c.io.sleep(.fromMilliseconds(beat_ms), .awake) catch return;
+            a.untilNext() catch return;
+        }
+    }
+
+    /// Until the next beat is due: in `beat_ms`, or as soon as a job came or went, or a heavy one
+    /// began or ceased to fit. GitHub can hand out the next job seconds after this one.
+    fn untilNext(a: *Agent) error{Canceled}!void {
+        var left: i64 = beat_ms;
+        while (left > 0) : (left -= look_ms) {
+            try a.c.io.sleep(.fromMilliseconds(look_ms), .awake);
+            const now = a.memory.changes();
+            if (now == a.seen) continue;
+            a.seen = now;
+            const load = a.memory.load();
+            if (load.jobs != a.sent.jobs or load.short() != a.sent.short()) return;
         }
     }
 
     fn beat(a: *Agent, arena: Allocator) !Hint {
         a.why = .{};
+        a.seen = a.memory.changes();
         const load = a.memory.load();
+        a.sent = load;
         const json = try std.json.Stringify.valueAlloc(arena, Beat{
             .ts_ms = wallMs(a.c.io),
             .jobs = load.jobs,
             .room = load.room,
+            .need_mb = load.need_mb,
+            .free_mb = load.free_mb,
             .idle_exit = a.c.cfg.idle_exit_secs > 0,
         }, .{});
         const message = try seal(arena, a.key, beat_context, json);
@@ -244,8 +276,14 @@ pub const Member = struct {
     beat: Beat = .{ .ts_ms = 0, .jobs = 0, .room = 0, .idle_exit = false },
     /// Since when it has had room at every beat.
     spare_since_ms: ?i64 = null,
-    /// Told to take no new job.
+    /// Told to take no new job: to be spared, or because a heavy one would wait here (`canSteer`).
     draining: bool = false,
+    steered: bool = false,
+    /// Not steered again before this.
+    steer_from_ms: i64 = std.math.minInt(i64),
+    /// A busy machine was short of room that this one had: not spared before this, so that its
+    /// runners do not register again for each job of the other.
+    spare_from_ms: i64 = std.math.minInt(i64),
     /// A job needs it: not drained before this.
     wanted_until_ms: i64 = std.math.minInt(i64),
 
@@ -262,6 +300,23 @@ pub const Member = struct {
 
     fn awake(m: *const Member, now_ms: i64) bool {
         return now_ms - (m.heard_ms orelse return false) < expiry_ms;
+    }
+
+    fn held(m: *const Member) bool {
+        return m.draining or m.steered;
+    }
+
+    fn short(m: *const Member) bool {
+        return m.beat.need_mb > m.beat.free_mb;
+    }
+
+    /// Whether a job too heavy for the busy `m` is better off here: it takes every job `m` does, and
+    /// has the room now. With nothing running it starts any job, so the margin an estimate has
+    /// (a tenth) need not fit.
+    fn relieves(o: *const Member, m: *const Member, now_ms: i64) bool {
+        if (o == m or !m.short() or o.short() or !o.awake(now_ms) or o.beat.room == 0) return false;
+        const need = if (o.beat.need_mb == 0) m.beat.need_mb - m.beat.need_mb / 10 else m.beat.need_mb;
+        return o.beat.free_mb >= need and o.covers(m);
     }
 
     fn spare(m: *const Member, now_ms: i64) bool {
@@ -334,13 +389,13 @@ pub const Coordinator = struct {
             const since = c.covered.get(job.id) orelse now_ms;
             if (now_ms - since < patience_ms) {
                 try still.put(c.gpa, job.id, since);
-                if (c.members[by].draining) c.members[by].wanted_until_ms = now_ms + spare_ms;
+                if (c.members[by].held()) c.members[by].wanted_until_ms = now_ms + spare_ms;
                 continue;
             }
             // Waited too long for what was said to be there. The count starts again: another
             // machine is woken for it once, not one at every poll.
-            for (c.members) |*m| if (m.draining and m.takes(job.labels)) {
-                m.wanted_until_ms = now_ms + spare_ms;
+            for (c.members) |*m| if (m.held() and m.takes(job.labels)) {
+                m.wanted_until_ms = now_ms + distrust_ms;
             };
             try out.append(arena, job);
         }
@@ -355,7 +410,7 @@ pub const Coordinator = struct {
         var drained: ?usize = null;
         for (c.members, room, 0..) |*m, r, i| {
             if (r == 0 or !m.takes(labels)) continue;
-            if (!m.draining) return i;
+            if (!m.held()) return i;
             drained = drained orelse i;
         }
         return drained;
@@ -363,7 +418,7 @@ pub const Coordinator = struct {
 
     /// What a beat did: whether its machine is to be drained from here on, and what changed, for
     /// the log.
-    const Heard = struct { drain: bool, drain_changed: bool, woke: bool };
+    const Heard = struct { drain: bool, steered: bool, drain_changed: bool, woke: bool };
 
     /// `m` said `b` at `now_ms`; null when the beat's time is not one to believe (`wall_ms` is the
     /// coordinator's).
@@ -375,14 +430,34 @@ pub const Coordinator = struct {
         if (woke) {
             m.spare_since_ms = null;
             m.draining = false;
+            m.steered = false;
         }
         m.ts_ms = b.ts_ms;
         m.heard_ms = now_ms;
         m.beat = b;
         m.spare_since_ms = if (b.room > 0) m.spare_since_ms orelse now_ms else null;
-        const was = m.draining;
+        const was = m.held();
+        for (c.members) |*o| if (o.awake(now_ms) and m.relieves(o, now_ms)) {
+            m.spare_from_ms = now_ms + spare_ms;
+        };
         m.draining = c.canSpare(m, now_ms);
-        return .{ .drain = m.draining, .drain_changed = m.draining != was, .woke = woke };
+        const steered = c.canSteer(m, now_ms);
+        if (m.steered and !steered) m.steer_from_ms = now_ms + steer_pause_ms;
+        m.steered = steered;
+        return .{ .drain = m.held(), .steered = steered, .drain_changed = m.held() != was, .woke = woke };
+    }
+
+    /// Whether `m`'s jobs are better taken by another: the heaviest it knows would have to wait
+    /// there, and would start now elsewhere (`Member.relieves`). Only for a machine that takes jobs:
+    /// not one drained, and not one that is itself short of room, so never two for each other. One
+    /// that relieves another is not spared (`spare_from_ms`).
+    fn canSteer(c: *const Coordinator, m: *const Member, now_ms: i64) bool {
+        if (!m.short() or now_ms < m.wanted_until_ms) return false;
+        if (!m.steered and now_ms < m.steer_from_ms) return false;
+        for (c.members) |*o| {
+            if (!o.draining and o.relieves(m, now_ms)) return true;
+        }
+        return false;
     }
 
     /// Whether `m`, which runs nothing and would stop for it, can be spared: another machine that
@@ -390,7 +465,8 @@ pub const Coordinator = struct {
     /// nothing, the last in the rules file is spared. Each is decided with the others' last
     /// decision, so one that takes jobs is always left.
     fn canSpare(c: *const Coordinator, m: *const Member, now_ms: i64) bool {
-        if (!m.beat.idle_exit or m.beat.jobs > 0 or now_ms < m.wanted_until_ms) return false;
+        if (!m.beat.idle_exit or m.beat.jobs > 0) return false;
+        if (now_ms < @max(m.wanted_until_ms, m.spare_from_ms)) return false;
         for (c.members) |*o| {
             if (o == m or o.draining or !o.awake(now_ms) or !o.spare(now_ms) or !o.covers(m)) continue;
             if (o.beat.jobs > 0 or !o.beat.idle_exit or o.command < m.command) return true;
@@ -412,7 +488,7 @@ pub const Coordinator = struct {
         if (h.woke)
             logfmt.info("cluster_awake", "name={f} jobs={d} room={d}", .{ logfmt.q(m.name), b.jobs, b.room });
         if (h.drain_changed)
-            logfmt.info("cluster_drain", "name={f} drain={}", .{ logfmt.q(m.name), h.drain });
+            logfmt.info("cluster_drain", "name={f} drain={} short_of_room={}", .{ logfmt.q(m.name), h.drain, h.steered });
         const text = try std.json.Stringify.valueAlloc(arena, Hint{ .drain = h.drain, .expires_in_ms = expiry_ms }, .{});
         return .{ .status = .ok, .body = try seal(arena, m.key, signature(message), text) };
     }
@@ -665,11 +741,18 @@ const TestCluster = struct {
 
     /// Machine `i` says so now: whether it is drained.
     fn beat(t: *TestCluster, i: usize, jobs: u32, room: u32) !bool {
+        return t.beatMb(i, jobs, room, 0, 0);
+    }
+
+    /// The same, with what its heaviest job needs and the largest that would start there.
+    fn beatMb(t: *TestCluster, i: usize, jobs: u32, room: u32, need_mb: u32, free_mb: u32) !bool {
         const m = &t.c.members[i];
         const h = t.c.heardFrom(m, .{
             .ts_ms = @max(t.now_ms, m.ts_ms + 1),
             .jobs = jobs,
             .room = room,
+            .need_mb = need_mb,
+            .free_mb = free_mb,
             .idle_exit = true,
         }, t.now_ms, t.now_ms) orelse return error.Refused;
         return h.drain;
@@ -793,6 +876,127 @@ test "a job that waits a minute though a machine says it has room is uncovered, 
     try testing.expectEqual(@as(usize, 0), t.c.covered.count());
 }
 
+test "a machine where a heavy job would wait takes none while another has the room, and again once that is full" {
+    var t: TestCluster = undefined;
+    try t.init(2);
+    defer t.deinit();
+    // The first runs a job and has room for a small one; the second runs nothing, and is not
+    // spared onto the first, however long that lasts.
+    const end = 5 * minute;
+    while (t.now_ms < end) : (t.now_ms += beat_ms) {
+        try testing.expect(!try t.beatMb(1, 0, 2, 0, 8000));
+        try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+    }
+    // The second took the heavy job: both are short of room, so both take jobs.
+    try testing.expect(!try t.beatMb(1, 1, 1, 6000, 2000));
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    try testing.expect(!try t.beatMb(1, 1, 1, 6000, 2000));
+    // It is done: the first is held back again, but not at once.
+    t.now_ms += beat_ms;
+    _ = try t.beatMb(1, 0, 2, 0, 8000);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    t.now_ms += steer_pause_ms;
+    _ = try t.beatMb(1, 0, 2, 0, 8000);
+    try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+    // Its own job done, it runs whatever comes.
+    try testing.expect(!try t.beatMb(0, 0, 2, 0, 9000));
+}
+
+test "a machine short of room takes jobs when the other is gone, smaller, for other jobs or does not say" {
+    var t: TestCluster = undefined;
+    try t.init(2);
+    defer t.deinit();
+    _ = try t.beatMb(1, 0, 2, 0, 8000);
+    try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+    t.now_ms += expiry_ms;
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    t.now_ms += steer_pause_ms;
+    _ = try t.beatMb(1, 0, 2, 0, 5399);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    _ = try t.beat(1, 0, 2);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    _ = try t.beatMb(1, 2, 0, 0, 8000);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    // Short of room for a heavier one of its own: it may be held back too.
+    _ = try t.beatMb(1, 1, 1, 9000, 7000);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    t.c.members[0].rules = &.{&.{"kvm"}};
+    _ = try t.beatMb(1, 0, 2, 0, 8000);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    t.c.members[0].rules = TestCluster.labels;
+    try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+}
+
+test "a job that needs all of a machine goes to an idle one of the same size" {
+    var t: TestCluster = undefined;
+    try t.init(2);
+    defer t.deinit();
+    _ = try t.beatMb(1, 0, 2, 0, 5900);
+    try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+    // One that works has to have room for the margin too.
+    t.now_ms += beat_ms;
+    _ = try t.beatMb(1, 1, 1, 2000, 5900);
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+}
+
+test "a spared machine is let go for a busy one short of room, which then waits for that, and for a minute after" {
+    var t: TestCluster = undefined;
+    try t.init(3);
+    defer t.deinit();
+    // The last is spared onto the first, which works and has room for all it knows.
+    var spared = false;
+    while (t.now_ms < 2 * minute) : (t.now_ms += beat_ms) {
+        _ = try t.beatMb(0, 1, 1, 256, 3000);
+        _ = try t.beatMb(1, 1, 1, 256, 3000);
+        spared = try t.beatMb(2, 0, 2, 0, 8000);
+    }
+    try testing.expect(spared);
+    // The second comes short: not held back while the last takes no job either.
+    try testing.expect(!try t.beatMb(1, 1, 1, 6000, 3000));
+    try testing.expect(!try t.beatMb(2, 0, 2, 0, 8000));
+    try testing.expect(try t.beatMb(1, 1, 1, 6000, 3000));
+    // Jobs that come and go on the second do not make the last's runners register each time.
+    const let_go = t.now_ms;
+    while (t.now_ms < let_go + spare_ms) : (t.now_ms += beat_ms) {
+        _ = try t.beatMb(0, 1, 1, 256, 3000);
+        _ = try t.beatMb(1, 0, 2, 0, 8000);
+        try testing.expect(!try t.beatMb(2, 0, 2, 0, 8000));
+    }
+    _ = try t.beatMb(1, 0, 2, 0, 8000);
+    try testing.expect(try t.beatMb(2, 0, 2, 0, 8000));
+}
+
+test "a machine with room that takes no job does not keep a busy one held back" {
+    var t: TestCluster = undefined;
+    try t.init(2);
+    defer t.deinit();
+    const job = [_]TestJob{.{ .id = 1, .labels = &.{"linux"} }};
+    while (t.now_ms < patience_ms) : (t.now_ms += beat_ms) {
+        _ = try t.beatMb(1, 0, 2, 0, 8000);
+        try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+        try testing.expectEqual(@as(usize, 0), try t.uncovered(&job));
+    }
+    _ = try t.uncovered(&job);
+    const end = t.now_ms + distrust_ms;
+    while (t.now_ms < end) : (t.now_ms += beat_ms) {
+        _ = try t.beatMb(1, 0, 2, 0, 8000);
+        try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+    }
+}
+
+test "more jobs than the other has room for end the hold on a machine short of room" {
+    var t: TestCluster = undefined;
+    try t.init(2);
+    defer t.deinit();
+    const jobs = [_]TestJob{ .{ .id = 1, .labels = &.{"linux"} }, .{ .id = 2, .labels = &.{"linux"} } };
+    _ = try t.beatMb(1, 0, 1, 0, 8000);
+    try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+    try testing.expectEqual(@as(usize, 0), try t.uncovered(jobs[0..1]));
+    try testing.expect(try t.beatMb(0, 1, 1, 6000, 3000));
+    try testing.expectEqual(@as(usize, 0), try t.uncovered(&jobs));
+    try testing.expect(!try t.beatMb(0, 1, 1, 6000, 3000));
+}
+
 test "a beat played back, from another time or signed by none of the machines is refused" {
     var t: TestCluster = undefined;
     try t.init(2);
@@ -894,6 +1098,25 @@ test "a pool's machine is drained and let go by what the coordinator answers, an
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "kind=cluster_coordinator_lost"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "the coordinator hears this machine"));
     try testing.expect(std.mem.indexOf(u8, said, "xxxx") == null);
+}
+
+test "a job taken is told at once, not at the next beat; nothing new is not" {
+    var slots: [3]admission.Admission.Slot = undefined;
+    var memory: admission.Admission = .init(testing.io, .{}, &slots);
+    memory.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    var gate: admission.Gate = .{ .pool = &memory };
+    var agent: Agent = .{ .c = undefined, .memory = &memory, .url = "", .key = "" };
+    agent.c.io = testing.io;
+    agent.seen = memory.changes();
+    agent.sent = memory.load();
+    const begun = awakeMs(testing.io);
+    try agent.untilNext();
+    try testing.expect(awakeMs(testing.io) - begun >= beat_ms);
+    try testing.expectEqual(null, gate.check());
+    gate.leave(true);
+    const taken = awakeMs(testing.io);
+    try agent.untilNext();
+    try testing.expect(awakeMs(testing.io) - taken < beat_ms);
 }
 
 test "machines that beat at once are each answered, beside a poll that asks who has room" {

@@ -227,6 +227,8 @@ pub const Admission = struct {
     /// (`drainUntil`, `cluster.zig`): it passes by itself, so a coordinator that is gone holds
     /// nothing.
     drain_until_ms: i64 = std.math.minInt(i64),
+    /// The largest job there was room for when nothing ran (`load`): the most this machine can hold.
+    idle_free_mb: u32 = std.math.maxInt(u32),
 
     /// Where the jobs' shared total is read (`totalRoomMb`), and the total the runner writes on that
     /// parent, which counts until it is there (the parent is made at the first job).
@@ -346,13 +348,32 @@ pub const Admission = struct {
         if (was != a.drained(now_ms)) a.changed();
     }
 
+    /// Whether it takes no new job now: an open poll is then given up (`loop.poll`).
+    pub fn isDrained(a: *Admission) bool {
+        a.mu.lockUncancelable(a.io);
+        defer a.mu.unlock(a.io);
+        return a.drained(std.Io.Clock.awake.now(a.io).toMilliseconds());
+    }
+
     fn drained(a: *const Admission, now_ms: i64) bool {
         return now_ms < a.drain_until_ms;
     }
 
     /// The jobs here (running, waiting at the gate, or about to start), and how many more there is
     /// room for: what a machine tells the cluster's coordinator.
-    pub const Load = struct { jobs: u32, room: u32 };
+    pub const Load = struct {
+        jobs: u32,
+        room: u32,
+        /// What the heaviest job known here needs, at most all the machine has; 0 with nothing
+        /// running, when any job starts. And the largest job that would start now.
+        need_mb: u32 = 0,
+        free_mb: u32 = 0,
+
+        /// A job may be handed out here that would have to wait.
+        pub fn short(l: Load) bool {
+            return l.need_mb > l.free_mb;
+        }
+    };
 
     /// The room is what `roomFor` counts, with every runner that has no job free: one polling
     /// holds none of it, and a drain is not looked at, since the coordinator that asked for it
@@ -366,9 +387,28 @@ pub const Admission = struct {
         for (a.slots) |s| jobs += @intFromBool(!s.warm and (s.waiting or s.running()));
         // The last slot is the pre-warm's.
         const free = std.math.lossyCast(u32, a.slots.len) -| 1 -| jobs;
-        const n = a.fits(signal, a.withHead(a.reserved(now_ms, 0, false), null, now_ms), free);
-        const alone = jobs == 0 and a.peers.jobs == 0 and free > 0;
-        return .{ .jobs = jobs, .room = if (alone) @max(n, 1) else n };
+        const base = a.withHead(a.reserved(now_ms, 0, false), null, now_ms);
+        const n = a.fits(signal, base, free);
+        const alone = jobs == 0 and a.peers.jobs == 0;
+        // After a kill for memory, big jobs wait while others run (`cooldownHold`).
+        const fit = free > 0 and (alone or now_ms >= a.cooldown_until_ms);
+        const free_mb = if (fit) a.largestFit(signal, base) else 0;
+        if (alone and free_mb > 0) a.idle_free_mb = free_mb;
+        return .{
+            .jobs = jobs,
+            .room = if (alone and free > 0) @max(n, 1) else n,
+            .need_mb = if (alone) 0 else @min(a.worstCase(), a.idle_free_mb),
+            .free_mb = free_mb,
+        };
+    }
+
+    /// The largest job, in MB, that `decide` lets start beside `base`.
+    fn largestFit(a: *const Admission, signal: Signals, base: Reservation) u32 {
+        if (decide(a.limits, signal, base, false) != null) return 0;
+        var mb: u64 = std.math.maxInt(u32);
+        if (signal.available_mb) |m| mb = @min(mb, m -| a.limits.min_available_mb -| base.mb);
+        if (signal.total_room_mb) |m| mb = @min(mb, m -| base.mb -| base.grow_mb);
+        return std.math.lossyCast(u32, mb);
     }
 
     /// How many jobs of a name not known, up to `most`, fit beside `base`.
@@ -2255,7 +2295,7 @@ pub const Hold = union(enum) {
                 s.now,
                 s.limit,
             }),
-            .drained => try w.writeAll("the cluster's coordinator packs jobs onto other machines " ++
+            .drained => try w.writeAll("the cluster's coordinator sends jobs to other machines " ++
                 "(RUNNER_CLUSTER_COORDINATOR)"),
         }
     }
@@ -6250,7 +6290,8 @@ test "a drained machine takes no new job by any path, runs what it has, and is l
     try std.testing.expectEqual(@as(u32, 0), pool.roomFor(2, 0));
     try std.testing.expect(pool.offer(.{ .request_id = 7, .key = 1 }).held == .drained);
     // The coordinator is told the room there is without the drain, which it counts on to end it.
-    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 1 }, pool.load());
+    const told = pool.load();
+    try std.testing.expectEqual([2]u32{ 1, 1 }, [2]u32{ told.jobs, told.room });
     // Told the same again: no runner is woken for it.
     seen = pool.changes();
     pool.drainUntil(now_ms + 2 * std.time.ms_per_hour);
@@ -6276,12 +6317,26 @@ test "a machine's load: runners polling take none of its room, and one with noth
     };
     var gates: [2]Gate = .{ .{ .pool = &pool, .slot = 0 }, .{ .pool = &pool, .slot = 1 } };
     for (&gates) |*g| try std.testing.expect(g.check() == null);
-    try std.testing.expectEqual(Admission.Load{ .jobs = 0, .room = 2 }, pool.load());
+    // 3613 MB available, less the floor.
+    try std.testing.expectEqual(Admission.Load{ .jobs = 0, .room = 2, .free_mb = 2077 }, pool.load());
     gates[0].leave(true);
-    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 1 }, pool.load());
+    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 1, .need_mb = 1024, .free_mb = 1053 }, pool.load());
+    try std.testing.expect(!pool.load().short());
+    // A heavier job is known: it would have to wait, though an average one would not.
+    pool.learnForTest(9, 2000);
+    const heavy = pool.load();
+    try std.testing.expect(heavy.short() and heavy.room == 1 and heavy.need_mb >= 2000);
+    // One that needs more than there is needs all of it.
+    pool.learnForTest(10, 9000);
+    try std.testing.expectEqual(@as(u32, 2077), pool.load().need_mb);
+    // After a kill for memory no big job starts beside another.
+    pool.cooldown_until_ms = std.math.maxInt(i64);
+    try std.testing.expectEqual(@as(u32, 0), pool.load().free_mb);
+    pool.cooldown_until_ms = std.math.minInt(i64);
     try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 1700000 kB\n" });
-    try std.testing.expectEqual(Admission.Load{ .jobs = 1, .room = 0 }, pool.load());
+    const full = pool.load();
+    try std.testing.expectEqual([3]u32{ 1, 0, 0 }, [3]u32{ full.jobs, full.room, full.free_mb });
     // Nothing runs: a job would run alone, whatever its size.
     _ = gates[0].ended();
-    try std.testing.expectEqual(Admission.Load{ .jobs = 0, .room = 1 }, pool.load());
+    try std.testing.expectEqual(Admission.Load{ .jobs = 0, .room = 1, .free_mb = 124 }, pool.load());
 }
