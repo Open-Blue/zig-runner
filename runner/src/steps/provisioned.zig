@@ -66,7 +66,7 @@ const fingerprint_len = 12;
 
 /// How the workflow packs the image (provisioned-image.yml), and the day `provisioned-pin.sh refresh`
 /// last asked for new packages. Both are here because a tag is never replaced.
-const layout = "zstd";
+const layout = "zstd, 2027-01-01";
 
 /// The script and the image it runs on, hashed: `sha256(image ++ "\n" ++ script ++ "\n" ++ layout)`,
 /// 12 hex digits. Not the installed packages' fingerprint (`set_up.package_fingerprint_script`), which
