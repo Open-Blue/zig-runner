@@ -153,12 +153,16 @@ jobs:
           if-no-files-found: ignore
 
   valgrind:
-    name: Valgrind
+    name: Valgrind (${{ matrix.part }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: read # to check out the code
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["1/1"]' || '["1/2", "2/2"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -200,6 +204,8 @@ jobs:
 
       - name: Every test under memcheck
         if: steps.tests.outputs.mode == 'all'
+        env:
+          ZIG_VALGRIND_PART: ${{ matrix.part }}
         run: .github/scripts/test/zig-valgrind.sh
 
       - name: The changed tests under memcheck
