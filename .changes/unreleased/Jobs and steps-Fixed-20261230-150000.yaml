@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Fixed
-body: Checkouts and actions work from SHA-256 git repositories as well as SHA-1 ones. A checkout of a SHA-256 repository failed with "couldn't find remote ref".
-time: 2026-12-30T15:00:00.000000-05:00
-custom:
-    PR: "1032"

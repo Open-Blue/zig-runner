@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: 'On a root runner, no image or registry a job names is reached on the machine''s own loopback or link-local addresses. `RUNNER_NATIVE_REGISTRY_LOOPBACK=true` allows loopback.'
-time: 2026-12-31T16:00:00.00000-05:00
-custom:
-    PR: "1062"

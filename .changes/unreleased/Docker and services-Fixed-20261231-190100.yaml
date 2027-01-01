@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: 'A Dockerfile''s `RUN`, and what follows it, is built again on a new day (UTC). A stored layer kept the packages it installed for as long as it was in the store.'
-time: 2026-12-31T19:01:00.00000-05:00
-custom:
-    PR: "1064"

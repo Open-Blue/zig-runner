@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: '`ADD` of a URL in a Dockerfile is written to disk as it arrives. The runner held the whole download in memory, up to 256 MiB.'
-time: 2026-12-31T18:00:00.00000-05:00
-custom:
-    PR: "1067"

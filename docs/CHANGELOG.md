@@ -10,6 +10,119 @@ Versions up to v0.2.0 were released from
 runner was developed; their entries below are written from those releases' notes.
 
 
+## v2.0.0 - 2027-01-01
+One command sets up a runner for GitHub, Gitea or Forgejo, and the settings of the old Dagger and Postgres modes are gone.
+
+**Update by January 4, 2027.** From that day GitHub stops sending jobs to v1.5.0 and older, which give it the version of a runner it no longer supports.
+
+**If you build Rust, or restore build output with a cache, check what v1.4.0 and v1.5.0 built.** They dated checked-out files to the year 2000, so cargo and make could take changed code for already built and give you the old program. Build again, without a cache, anything you published from a job on those versions.
+
+**Before you upgrade**
+
+* Look through the flags you start the runner with. It does not start with one that was removed: `--mem-per-job-mb`, `--db-check`, `--priority-freeze` and its two companions, and those of the Dagger and Postgres modes, such as `--backend` and `--engine`.
+* The same settings in an environment file do nothing, and there is no message. `RUNNER_BACKEND=dagger` used to stop the runner; now it starts and runs jobs natively.
+* For a job's memory, use `RUNNER_NATIVE_MEM_PER_JOB_MB`. `RUNNER_MEM_PER_JOB_MB` already had no effect.
+* If you kept job logs in Postgres, they now go only to the system journal. The data in your database is not touched.
+* The first jobs after the update are slower: the step cache and Zig's build cache start empty, and Dockerfile layers are built once more. Memory estimates that the Dagger mode saved are learned again.
+* A runner that runs as root no longer pulls a job's images from a registry on the machine's own `localhost`. If your jobs use one, set `RUNNER_NATIVE_REGISTRY_LOOPBACK=true`.
+* A new run now always runs its steps, even on the same commit. Stored results are reused only when you press "Re-run jobs" on the same day (UTC). Before, a nightly audit of an unchanged commit could show an old result. A Dockerfile's `RUN` is also built again each day.
+* A Dockerfile's `COPY --from=$NAME` is refused, as Docker refuses it. Write the stage's name.
+* An action's own `action.yml` reads only the contexts GitHub allows there. Pass it `secrets`, `vars` and `needs` with `with:`. On Gitea and Forgejo only `secrets` is withheld.
+
+### Jobs and steps
+
+**Added**
+
+* Jobs can use the machine's `/dev/kvm` and NVIDIA GPUs where `RUNNER_NATIVE_DEVICES` allows them. Off by default, and never for a job the runner does not vouch for. ([#1017](https://github.com/Open-Blue/zig-runner/pull/1017))
+* Steps after a JavaScript action such as `actions/setup-go` can replay on GitHub, when the action left the same files and the job's token can only read. ([#1042](https://github.com/Open-Blue/zig-runner/pull/1042))
+
+**Fixed**
+
+* Checkouts and actions work from SHA-256 git repositories as well as SHA-1 ones. A checkout of a SHA-256 repository failed with "couldn't find remote ref". ([#1032](https://github.com/Open-Blue/zig-runner/pull/1032))
+* Problem matcher patterns may use groups and backreferences in the test of a conditional group, and repeats of an empty group count towards the pattern's size limit. ([#1059](https://github.com/Open-Blue/zig-runner/pull/1059))
+* A lone carriage return ends a line of a step's output, as in GitHub's runner, so a workflow command after one is carried out. ([#1059](https://github.com/Open-Blue/zig-runner/pull/1059))
+* An action's own file reads only the contexts GitHub allows there: `secrets`, `vars` and `needs` must be passed with `with:`. On Gitea and Forgejo only `secrets` is withheld. ([#1059](https://github.com/Open-Blue/zig-runner/pull/1059))
+* A replayed step no longer mixes the results of two runs of the step before it, and a step that points into the tool cache no longer runs over what it left last time. ([#1053](https://github.com/Open-Blue/zig-runner/pull/1053))
+* A damaged or malicious image layer, `ADD`ed archive or build context is refused with a message. It could crash the runner or use up its memory. ([#1061](https://github.com/Open-Blue/zig-runner/pull/1061))
+* The result of a job that ends while the network or the platform is down is reported once it is back, for ten minutes. It was lost after 17 to 33 seconds. ([#1058](https://github.com/Open-Blue/zig-runner/pull/1058))
+* A job no longer hangs, past its timeout or cancel, on a pipe or a held output an earlier step left, and an exec that could not start no longer drops an earlier step's files. ([#1066](https://github.com/Open-Blue/zig-runner/pull/1066))
+* On a rootless runner, a step that leaves a directory its user cannot open (`chmod 000`) no longer stops the rest of the job from being cached. ([#1060](https://github.com/Open-Blue/zig-runner/pull/1060))
+* Checked-out files have the time of the checkout, as on GitHub. They were dated 2000, so cargo or make with a kept or restored build could take changed code for built. ([#1071](https://github.com/Open-Blue/zig-runner/pull/1071))
+* A stored step result is reused only in "Re-run jobs" of the same run on the same day (UTC). A nightly audit of an unchanged commit could show its old result, with no time limit. ([#1064](https://github.com/Open-Blue/zig-runner/pull/1064))
+* The default Ubuntu job images have Ubuntu's latest security updates when they are made. Packages that came with Ubuntu's own image, such as openssl and libc, were left as they were. ([#1065](https://github.com/Open-Blue/zig-runner/pull/1065))
+* Zig's kept build cache starts empty after the update, as the old one could hold what cargo or make wrongly took for built. ([#1073](https://github.com/Open-Blue/zig-runner/pull/1073))
+
+### Docker and services
+
+**Fixed**
+
+* `docker login` and `docker/login-action` work in jobs with the Docker API. They failed before with "not supported by zig-runner yet". ([#1025](https://github.com/Open-Blue/zig-runner/pull/1025))
+* A `docker build` session that ends a call early resets the right stream. ([#1059](https://github.com/Open-Blue/zig-runner/pull/1059))
+* A job container's new named volume whose filling from the image was cut off, by a crash or a killed runner, is filled again instead of used half full. ([#1056](https://github.com/Open-Blue/zig-runner/pull/1056))
+* Output of `docker logs`, `exec`, `attach`, `build`, `save` and `events` in a job is no longer cut short, without an error, when its reader pauses for more than 10 seconds. ([#1054](https://github.com/Open-Blue/zig-runner/pull/1054))
+* Dockerfiles are read as Docker reads them: quotes, `${NAME%x}` and the other forms, spaces in values, and the spaces that start a continued line. What Docker refuses is refused. ([#1057](https://github.com/Open-Blue/zig-runner/pull/1057))
+* `docker stop` sends an image's `STOPSIGNAL` or `--stop-signal`, not always SIGTERM. Images keep `EXPOSE` and `VOLUME`, and a base image's `ONBUILD` instructions run. ([#1057](https://github.com/Open-Blue/zig-runner/pull/1057))
+* On a root runner, no image or registry a job names is reached on the machine's own loopback or link-local addresses. `RUNNER_NATIVE_REGISTRY_LOOPBACK=true` allows loopback. ([#1062](https://github.com/Open-Blue/zig-runner/pull/1062))
+* A large build context no longer fills the runner's memory: its files are received and hashed in pieces. ([#1062](https://github.com/Open-Blue/zig-runner/pull/1062))
+* A `docker stop` with a very long timeout waits, where it could end the runner. ([#1062](https://github.com/Open-Blue/zig-runner/pull/1062))
+* `ADD` of a gzip or zstd archive with a wrong checksum fails the build. It could unpack damaged files, or copy the archive as it was. ([#1062](https://github.com/Open-Blue/zig-runner/pull/1062))
+* Two jobs that build the same Dockerfile at once both succeed. A container started while `docker rm -f` or `docker stop` ends its last run is no longer left running unseen, or killed. ([#1060](https://github.com/Open-Blue/zig-runner/pull/1060))
+* `ADD` of a URL in a Dockerfile is written to disk as it arrives. The runner held the whole download in memory, up to 256 MiB. ([#1067](https://github.com/Open-Blue/zig-runner/pull/1067))
+* Of two containers started at once that publish the same port under another number (`-p 8080:80`), one starts. Both could be refused. ([#1067](https://github.com/Open-Blue/zig-runner/pull/1067))
+* A Dockerfile's `RUN`, and what follows it, is built again on a new day (UTC). A stored layer kept the packages it installed for as long as it was in the store. ([#1064](https://github.com/Open-Blue/zig-runner/pull/1064))
+
+### Memory and disk
+
+**Removed**
+
+* The setting `RUNNER_MEM_PER_JOB_MB`, which already had no effect. Its flag, `--mem-per-job-mb`, is now refused as unknown. Use `RUNNER_NATIVE_MEM_PER_JOB_MB`. ([#1036](https://github.com/Open-Blue/zig-runner/pull/1036))
+* Pausing jobs of low priority under memory pressure (`RUNNER_PRIORITY_FREEZE` and its two settings), off by default. Priorities still order the jobs and share out processor, disk and memory. ([#1038](https://github.com/Open-Blue/zig-runner/pull/1038))
+
+### GitHub
+
+**Added**
+
+* `RUNNER_SCALE_SET` is no longer experimental for one repository with a token. For an organization or with a GitHub App it still is. ([#1028](https://github.com/Open-Blue/zig-runner/pull/1028))
+
+**Fixed**
+
+* The runner gives GitHub the version of the current runner, 2.339.1. GitHub stops sending jobs to runners at 2.338.0, the version given before, on January 4, 2027. ([#1033](https://github.com/Open-Blue/zig-runner/pull/1033))
+* A runner with a GitHub App that starts while GitHub or the network is down waits for it. It used to stop for good after half a minute. ([#1058](https://github.com/Open-Blue/zig-runner/pull/1058))
+* A runner set up with a registration token no longer takes a rate limit or a wrong clock for its removal on GitHub, and keeps trying. A first registration that meets an outage is tried again too. ([#1058](https://github.com/Open-Blue/zig-runner/pull/1058))
+
+### Gitea and Forgejo
+
+**Added**
+
+* `zig-runner setup --url https://git.example.com/OWNER/REPO` adds a runner for a Gitea or Forgejo repository, organization, user or whole instance, as it does for GitHub. ([#1034](https://github.com/Open-Blue/zig-runner/pull/1034))
+
+**Fixed**
+
+* A runner that starts before its Gitea or Forgejo, as after a power cut, waits for it. It used to stop for good. ([#1058](https://github.com/Open-Blue/zig-runner/pull/1058))
+
+### Running the runner
+
+**Added**
+
+* `zig-runner scale` can coordinate a cluster: it starts one machine at a time, only when none awake has room, and packs jobs onto fewer. It also watches Gitea and Forgejo queues. ([#1013](https://github.com/Open-Blue/zig-runner/pull/1013))
+* `RUNNER_METRICS_LISTEN` serves Prometheus metrics: jobs by result, how long they ran and waited, memory, step cache and store. Off by default. ([#1015](https://github.com/Open-Blue/zig-runner/pull/1015))
+* Job hooks: `ACTIONS_RUNNER_HOOK_JOB_STARTED` and `_COMPLETED` run an operator's script around every job, in its sandbox and not on the host as GitHub does ([#1016](https://github.com/Open-Blue/zig-runner/pull/1016))
+* `zig-runner setup --url URL` checks a new machine, registers a runner with GitHub and starts it as a service; each run adds another. ([#1031](https://github.com/Open-Blue/zig-runner/pull/1031))
+* `zig-runner setup --vm` puts the runner in an Incus virtual machine of its own, made from Ubuntu's cloud image. ([#1035](https://github.com/Open-Blue/zig-runner/pull/1035))
+
+**Removed**
+
+* The optional Postgres mode: `DATABASE_URL`, `LOG_FLUSH_*` and `--db-check`. Job logs go to the system journal, as they do without it. ([#1020](https://github.com/Open-Blue/zig-runner/pull/1020))
+* The settings of the old Dagger and Postgres modes, such as `RUNNER_BACKEND`, `RUNNER_ENGINE` and `DATABASE_URL`. In the environment they do nothing; a runner given their flags does not start. ([#1037](https://github.com/Open-Blue/zig-runner/pull/1037))
+
+**Fixed**
+
+* The idle power-off (`zig-runner-idle-poweroff.conf`) waits for the other runners on the machine. Before, it could cut off their jobs. ([#1044](https://github.com/Open-Blue/zig-runner/pull/1044))
+* Docker Compose installs the newest release. It was held at an image from November 13. ([#1044](https://github.com/Open-Blue/zig-runner/pull/1044))
+* `zig-runner setup` registers the runner last, once all its service needs is in place. A machine that could not take the service was left with a runner on the forge. ([#1058](https://github.com/Open-Blue/zig-runner/pull/1058))
+
+[Updating a machine](https://github.com/Open-Blue/zig-runner/blob/v2.0.0/docs/running.md#update) · [Every commit since v1.5.0](https://github.com/Open-Blue/zig-runner/compare/v1.5.0...v2.0.0)
+
 ## v1.5.0 - 2026-12-28
 Docker Compose works in jobs, jobs run on the Ubuntu release their label names, and the default image has the compilers and tools more projects need.
 

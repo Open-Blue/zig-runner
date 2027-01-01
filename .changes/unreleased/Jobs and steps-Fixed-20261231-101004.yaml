@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Fixed
-body: 'An action''s own file reads only the contexts GitHub allows there: `secrets`, `vars` and `needs` must be passed with `with:`. On Gitea and Forgejo only `secrets` is withheld.'
-time: 2026-12-31T10:10:04.000000-05:00
-custom:
-    PR: "1059"

@@ -1,6 +1,0 @@
-component: Running the runner
-kind: Added
-body: '`RUNNER_METRICS_LISTEN` serves Prometheus metrics: jobs by result, how long they ran and waited, memory, step cache and store. Off by default.'
-time: 2026-12-28T16:12:50.108404-05:00
-custom:
-    PR: "1015"

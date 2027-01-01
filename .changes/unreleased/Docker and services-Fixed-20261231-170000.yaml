@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: 'Two jobs that build the same Dockerfile at once both succeed. A container started while `docker rm -f` or `docker stop` ends its last run is no longer left running unseen, or killed.'
-time: 2026-12-31T17:00:00.00000-05:00
-custom:
-    PR: "1060"

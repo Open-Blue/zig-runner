@@ -1,6 +1,0 @@
-component: Docker and services
-kind: Fixed
-body: '`docker login` and `docker/login-action` work in jobs with the Docker API. They failed before with "not supported by zig-runner yet".'
-time: 2026-12-29T00:52:55.50611-05:00
-custom:
-    PR: "1025"

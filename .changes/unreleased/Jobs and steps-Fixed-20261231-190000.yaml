@@ -1,6 +1,0 @@
-component: Jobs and steps
-kind: Fixed
-body: 'A stored step result is reused only in "Re-run jobs" of the same run on the same day (UTC). A nightly audit of an unchanged commit could show its old result, with no time limit.'
-time: 2026-12-31T19:00:00.00000-05:00
-custom:
-    PR: "1064"
