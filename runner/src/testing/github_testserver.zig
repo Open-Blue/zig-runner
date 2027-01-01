@@ -15,9 +15,10 @@
 //!                5000, resetting at 1700000000, resource `core`)
 //!   /broker/message?...  200, a `RunnerJobRequest` whose run service is /nowhere (so acquirejob
 //!                answers 404); each one counted in `Server.polls`
-//!   /silent      never answered: the connection stays open, as one to a peer that went away
+//!   /silent, /silent/...  never answered: the connection stays open, as one to a peer that went away
 //!                without a word does (written to, never read from)
 //!   /silent-once/...  never answered the first time (of all such paths), 200 "ok" after that
+//!                (/silent-once/broker/message?... as /broker/message, to a busy runner alone)
 //!   /keep        200 "kept", and the connection kept alive; the next request on it is never
 //!                answered, as on a kept-alive connection GitHub dropped silently while idle
 //!   /keep-close  200 "kept", the connection kept alive as far as the client knows, then closed
@@ -314,9 +315,11 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         }
     } else r.interface.discardAll(body_len) catch return .close;
     if (std.mem.eql(u8, path, "/quit")) return .quit;
-    if (std.mem.eql(u8, path, "/silent")) return .hold;
+    if (std.mem.eql(u8, path, "/silent") or std.mem.startsWith(u8, path, "/silent/")) return .hold;
     if (std.mem.startsWith(u8, path, "/silent-once/")) {
         if (s.silent_once.fetchAdd(1, .acq_rel) == 0) return .hold;
+        if (std.mem.startsWith(u8, path, "/silent-once/broker/") and
+            std.mem.indexOf(u8, path, "status=Busy") == null) return .hold;
     }
 
     var wb: [1024]u8 = undefined;
@@ -379,7 +382,9 @@ fn answer(s: *Server, conn: Io.net.Stream) Outcome {
         out.writeAll("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n" ++
             "Retry-After: 7\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Limit: 5000\r\n" ++
             "X-RateLimit-Reset: 1700000000\r\nX-RateLimit-Resource: core\r\n\r\n") catch return .close;
-    } else if (std.mem.startsWith(u8, path, "/broker/message?")) {
+    } else if (std.mem.startsWith(u8, path, "/broker/message?") or
+        std.mem.startsWith(u8, path, "/silent-once/broker/message?"))
+    {
         _ = s.polls.fetchAdd(1, .acq_rel);
         var body_buf: [256]u8 = undefined;
         const body = std.fmt.bufPrint(

@@ -120,6 +120,9 @@ pub const Runner = struct {
     /// ones (`RUNNER_GITHUB_REGISTRATIONS`, `github/registration.zig`): every cycle runs as it, and
     /// none removes it. Null registers a JIT runner each cycle.
     registered: ?jitconfig.Jit = null,
+    /// How long a drained runner listens once more (`listen`): what GitHub had for it came within
+    /// 0.2 s.
+    last_look: std.Io.Duration = .fromSeconds(2),
 };
 
 /// Poll responses are 202 when idle. A fresh token is minted before the old one can expire.
@@ -437,13 +440,7 @@ pub fn serve(slot: Runner) !Exit {
     var held_name: ?[]const u8 = null;
     while (true) {
         // The memory gate (#126): register only once the machine has the memory for one more job.
-        if (c.gate) |g| if (checkGate(c, g)) |hold| {
-            // A registration made while the last job finished would sit idle: a runner GitHub can
-            // hand a job to, that is not asking for one.
-            if (next) |r| {
-                next = null;
-                r.discard(c);
-            }
+        if (c.gate) |g| if (checkGate(c, g)) |hold| if (!looksOnce(c, &next, hold)) {
             held_name = try runnerNameBuf(&held_name_buf, c);
             var hc = c;
             hc.name = held_name.?;
@@ -525,6 +522,17 @@ fn watchJobsTotal(c: Runner, m: *admission.Admission) void {
     };
     const limits = native_cgroup.Limits.of(c.io, cfg, dir);
     m.watchTotal(dir, if (limits.memory_total) |b| b >> 20 else null);
+}
+
+/// Whether the runner registered while the last job finished still gets its cycle on `hold`: on a
+/// drain, for its last look (`listen`). Otherwise it is removed: it would sit idle, a runner GitHub
+/// can hand a job to, that is not asking for one.
+fn looksOnce(c: Runner, next: *?*Registering, hold: admission.Hold) bool {
+    const r = next.* orelse return false;
+    if (hold == .drained) return true;
+    next.* = null;
+    r.discard(c);
+    return false;
 }
 
 pub fn admit(c: Runner, g: *admission.Gate, hold: admission.Hold) !bool {
@@ -1880,11 +1888,16 @@ const Polled = union(enum) { poll: anyerror!broker.Response, stop: void, drained
 pub const poll_timeout: std.Io.Duration = .fromSeconds(90);
 
 /// One long poll for a message (it can take about 50 s), given up as soon as a stop is requested or
-/// `timeout` passes, or the cluster's coordinator asks for no new job (a job handed out meanwhile
-/// would wait here): the poll runs next to watchers and a timer, and whichever ends first cancels
-/// the others (a blocked read is interrupted, and its connection is not reused). The cycle's
-/// cleanup then deletes the session and the registration.
-fn poll(c: Runner, url: []const u8, token: []const u8, timeout: std.Io.Duration) !Polled {
+/// `timeout` passes, or `memory` is drained (null: not looked at): the poll runs next to watchers
+/// and a timer, and whichever ends first cancels the others (a blocked read is interrupted, and its
+/// connection is not reused). The cycle's cleanup then deletes the session and the registration.
+fn poll(
+    c: Runner,
+    url: []const u8,
+    token: []const u8,
+    timeout: std.Io.Duration,
+    memory: ?*admission.Admission,
+) !Polled {
     var buf: [4]Polled = undefined;
     var sel: std.Io.Select(Polled) = .init(c.io, &buf);
     // A task that could not start must not leave the ones that did running on `buf`.
@@ -1892,17 +1905,17 @@ fn poll(c: Runner, url: []const u8, token: []const u8, timeout: std.Io.Duration)
     try sel.concurrent(.poll, pollOnce, .{ c.arena, c.io, url, token });
     try sel.concurrent(.stop, waitForStop, .{c});
     try sel.concurrent(.timeout, waitFor, .{ c.io, timeout });
-    // A scale set's job was admitted before it was acquired.
-    if (c.jit == null) if (c.gate) |g| try sel.concurrent(.drained, waitForDrain, .{ c.io, g.pool });
+    if (memory) |m| try sel.concurrent(.drained, waitForDrain, .{ c.io, m });
     // A cancel of the poll itself is passed on, not taken for a stop: `errdefer` ends the tasks.
     var first = try sel.await();
     while (sel.cancel()) |late| first = orAnswer(first, late);
     return first;
 }
 
-/// What ended a poll; for a drain, the answer that came in the same moment, which may hold a job.
+/// What ended a poll; for a drain or a timeout, the answer that came in the same moment, which may
+/// hold a job.
 fn orAnswer(first: Polled, late: Polled) Polled {
-    if (first != .drained or late != .poll) return first;
+    if ((first != .drained and first != .timeout) or late != .poll) return first;
     return if (late.poll) |_| late else |_| first;
 }
 
@@ -2182,6 +2195,9 @@ pub fn cycle(c: Runner) !Cycle {
 /// Polls the session until a job comes, and runs it. Before each poll the runner checks that the
 /// machine still has the memory for a job (`admission.zig`); when it does not, the cycle ends
 /// rather than sit registered and silent, and `serve` waits for memory before registering again.
+/// When only the cluster's coordinator asks it to take no job, it polls once more first
+/// (`last_look`): jobs come in bursts, so GitHub may just have picked this runner for one, and would
+/// give that to another only after a minute or more.
 /// `token` is kept fresh for the cycle's end, which deletes the session with it.
 fn listen(
     c: Runner,
@@ -2192,24 +2208,35 @@ fn listen(
     token_at: *i64,
 ) !Cycle {
     var status: std.http.Status = .ok;
+    // A scale set's job was admitted before it was acquired (`Listener`).
+    const gate = if (c.jit == null) c.gate else null;
+    var last = false;
     while (true) {
         if (stopRequested()) return .stopped;
-        // A scale set's job was admitted before it was acquired (`Listener`).
-        if (c.jit == null) if (c.gate) |g| if (checkGate(c, g)) |hold| {
-            holdingBack(c, g, hold);
+        const hold = if (gate) |g| checkGate(c, g) else null;
+        if (hold) |h| if (last or h != .drained) {
+            holdingBack(c, gate.?, h);
             return .held;
         };
+        last = hold != null;
         const now = std.Io.Clock.awake.now(c.io).toSeconds();
         if (now - token_at.* > token_refresh_secs) {
             token.* = mintTokenRetrying(c, creds, &status) catch |e|
                 return failHttp(c, "oauth token refresh", e, status);
             token_at.* = now;
         }
-        const url = try broker.messageUrl(c.arena, base, sid, "Online");
-        const m = switch (try poll(c, url, token.*, poll_timeout)) {
+        // Busy, on the last look: GitHub gives it what it had picked it for, and no other job.
+        const url = try broker.messageUrl(c.arena, base, sid, if (last) "Busy" else "Online");
+        const memory = if (gate) |g| g.pool else null;
+        const polled = try if (last)
+            poll(c, url, token.*, c.last_look, null)
+        else
+            poll(c, url, token.*, poll_timeout, memory);
+        const m = switch (polled) {
             .stop => return .stopped,
             .drained => continue,
             .timeout => {
+                if (last) continue;
                 // Not a failure: the next poll goes out on a new connection. If the session did
                 // not survive what killed this one, that poll fails and the cycle starts afresh.
                 try say(c, "'{s}': no answer to a poll in {d} s; polling again", .{
@@ -2840,7 +2867,7 @@ test "a poll that is never answered is given up after its timeout" {
     const c = testRunner(a.allocator(), &log, &err, &cfg);
 
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
-    const r = try poll(c, url, "token", .fromMilliseconds(300));
+    const r = try poll(c, url, "token", .fromMilliseconds(300), null);
     const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
     try std.testing.expect(r == .timeout);
     // Not before its time; how long after is the machine's, and a poll its timeout did not end
@@ -2879,7 +2906,7 @@ test "a stop signal ends a long poll in flight on the library, promptly, and the
     defer signalling.cancel(io);
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     // A timeout that would be waited for 60 s if the stop did not end the poll.
-    const r = try poll(c, url, "token", .fromSeconds(60));
+    const r = try poll(c, url, "token", .fromSeconds(60), null);
     const took = std.Io.Clock.awake.now(io).toMilliseconds() - started;
     try std.testing.expect(r == .stop);
     // The signal came at 500 ms; a poll the stop did not end would have taken its 60 s timeout.
@@ -2890,43 +2917,107 @@ test "a stop signal ends a long poll in flight on the library, promptly, and the
     try std.testing.expectEqual(std.http.Status.ok, echo.status);
 }
 
-test "a drain ends a long poll in flight, and leaves a scale set's alone" {
+test "a drained runner polls once more before it lets go, and runs the job that comes" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
+    const arena = a.allocator();
     const io = std.testing.io;
-    var server: @import("testing/github_testserver.zig").Server = undefined;
+    const Server = @import("testing/github_testserver.zig").Server;
+    var server: Server = undefined;
     try server.start();
     defer server.stop();
-    var url_buf: [64]u8 = undefined;
-    const url = server.url(&url_buf, "127.0.0.1", "/silent");
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var log: sink.LogSink = .{ .stdout = .{ .writer = &out.writer } };
     var cfg: Config = .{ .gh_token = "", .scope = undefined };
-    var c = testRunner(a.allocator(), &log, &out.writer, &cfg);
-    var slots: [2]admission.Admission.Slot = undefined;
+    var c = testRunner(arena, &log, &out.writer, &cfg);
+    var slots: [1]admission.Admission.Slot = undefined;
     var memory: admission.Admission = .init(io, .{}, &slots);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = "MemAvailable: 8388608 kB\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=0.00 avg60=0.00 avg300=0.00 total=900\n" });
+    memory.paths = .{
+        .meminfo = try std.fs.path.join(arena, &.{ dir, "meminfo" }),
+        .pressure = try std.fs.path.join(arena, &.{ dir, "pressure" }),
+    };
     var gate: admission.Gate = .{ .pool = &memory };
     c.gate = &gate;
+    // ThreadSanitizer can freeze the process for seconds: no answer here is late.
+    c.last_look = .fromSeconds(60);
     stop_signals.store(0, .release);
-    try std.testing.expect(try poll(c, url, "token", .fromMilliseconds(200)) == .timeout);
+    const creds: auth.Credentials = undefined;
+    var token: []const u8 = "tok";
+    var token_at = std.Io.Clock.awake.now(io).toSeconds();
+    var bufs: [3][64]u8 = undefined;
+    const silent = server.url(&bufs[0], "127.0.0.1", "/silent/");
+    const silent_once = server.url(&bufs[1], "127.0.0.1", "/silent-once/broker/");
+    const broker_url = server.url(&bufs[2], "127.0.0.1", "/broker/");
+
+    // GitHub had picked the runner for a job as its poll was cut (its acquirejob answers 404).
     const Drain = struct {
-        fn soon(m: *admission.Admission) void {
-            m.io.sleep(.fromMilliseconds(100), .awake) catch return;
+        fn oncePolled(m: *admission.Admission, s: *Server) void {
+            while (s.silent_once.load(.acquire) == 0)
+                m.io.sleep(.fromMilliseconds(5), .awake) catch return;
             m.drainUntil(std.math.maxInt(i64));
         }
     };
-    var draining = try io.concurrent(Drain.soon, .{&memory});
+    var draining = try io.concurrent(Drain.oncePolled, .{ &memory, &server });
     defer draining.cancel(io);
-    try std.testing.expect(try poll(c, url, "token", .fromSeconds(60)) == .drained);
+    try std.testing.expect(try listen(c, creds, silent_once, "s", &token, &token_at) == .failed);
+    try std.testing.expectEqual(@as(u32, 1), server.polls.load(.acquire));
+    // The drain cut the first poll, not its timeout.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "no answer to a poll") == null);
+    // A session opened while the last job finished is asked too, though it never polled.
+    try std.testing.expect(try listen(c, creds, broker_url, "s", &token, &token_at) == .failed);
+    try std.testing.expectEqual(@as(u32, 2), server.polls.load(.acquire));
+    // Nothing comes: it lets go.
+    c.last_look = .fromMilliseconds(100);
+    try std.testing.expectEqual(Cycle.held, try listen(c, creds, silent, "s", &token, &token_at));
+    // Nor is a job taken that the machine has no room for.
+    try tmp.dir.writeFile(io, .{ .sub_path = "pressure", .data = "some avg10=50.00 avg60=20.00 avg300=5.00 total=900\n" });
+    try std.testing.expectEqual(Cycle.held, try listen(c, creds, broker_url, "s", &token, &token_at));
+    try std.testing.expectEqual(@as(u32, 2), server.polls.load(.acquire));
+    // A scale set's, whose job was admitted before, polls on until the stop.
     c.jit = @as(@TypeOf(c.jit.?), undefined);
-    try std.testing.expect(try poll(c, url, "token", .fromMilliseconds(200)) == .timeout);
+    const Stop = struct {
+        fn later(i: std.Io) void {
+            i.sleep(.fromMilliseconds(600), .awake) catch return;
+            stop_signals.store(1, .release);
+        }
+    };
+    defer stop_signals.store(0, .release);
+    var stopping = try io.concurrent(Stop.later, .{io});
+    defer stopping.cancel(io);
+    try std.testing.expectEqual(Cycle.stopped, try listen(c, creds, silent, "s", &token, &token_at));
 }
 
-test "a job that came in the moment of a drain is not thrown away" {
+test "the runner registered during the last job looks once on a drain, and is removed on any other hold" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &w } };
+    var cfg: Config = .{ .gh_token = "", .scope = undefined, .name_prefix = "r" };
+    const c = testRunner(a.allocator(), &log, &w, &cfg);
+    FakeGitHub.reset();
+    var next: ?*Registering = null;
+    try std.testing.expect(!looksOnce(c, &next, .drained));
+    next = try Registering.startWith(c, FakeGitHub.calls);
+    try std.testing.expect(looksOnce(c, &next, .drained));
+    try std.testing.expect(next != null);
+    try std.testing.expect(!looksOnce(c, &next, .{ .pressure = .{ .now = 5000, .limit = 1000 } }));
+    try std.testing.expect(next == null);
+    try std.testing.expectEqual(@as(u32, 1), FakeGitHub.deletes);
+}
+
+test "a job that came in the moment of a drain or a timeout is not thrown away" {
     const answered: Polled = .{ .poll = .{ .status = .ok, .body = "{}" } };
     try std.testing.expect(orAnswer(.drained, answered) == .poll);
     try std.testing.expect(orAnswer(.drained, .{ .poll = error.Canceled }) == .drained);
+    try std.testing.expect(orAnswer(.timeout, answered) == .poll);
+    try std.testing.expect(orAnswer(.timeout, .{ .poll = error.Canceled }) == .timeout);
     try std.testing.expect(orAnswer(.stop, answered) == .stop);
 }
 

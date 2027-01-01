@@ -1,0 +1,6 @@
+component: GitHub
+kind: Fixed
+body: A job GitHub had just picked a machine for, as the coordinator asked that machine to take no new job, no longer waits a minute or more for another runner.
+time: 2027-01-01T18:00:00.000000-05:00
+custom:
+    PR: "1078"
