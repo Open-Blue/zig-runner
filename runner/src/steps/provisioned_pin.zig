@@ -7,10 +7,10 @@ const std = @import("std");
 const Variant = @import("provisioned.zig").Variant;
 
 pub const pins: std.enums.EnumFieldStruct(Variant, Pin, null) = .{
-    .@"24.04-root" = .{ .fingerprint = "ac11f17f6c09", .digest = "sha256:9e3d25ac19b51e825ff91b2f802afbcaadab9e3ad4284ac0788a79d9d2852e16" },
-    .@"24.04-runner" = .{ .fingerprint = "a7b5c7912056", .digest = "sha256:7791ae0b95ee0746e85b3a79c4ee2138014134b37a16a7f36df8b6c83d721f45" },
-    .@"26.04-root" = .{ .fingerprint = "ff179ed57515", .digest = "sha256:6da2ba8328a43a2f7e1cf0b55927a87336fd684fb5a67d88f74fd00fcd8e9778" },
-    .@"26.04-runner" = .{ .fingerprint = "5dd088a93376", .digest = "sha256:abedd35b499504b1023fcd765f5689b15c984014c380a40afda56e79aa7e20d2" },
+    .@"24.04-root" = .{ .fingerprint = "59480b2ac893", .digest = "sha256:0a5022561d7daae74504fa74e718bcfb42c439b1c167688c8a44fb4044178a3d" },
+    .@"24.04-runner" = .{ .fingerprint = "64fac0dfacb8", .digest = "sha256:0e207d4ea8be4375057188b739793427920315d8bcffee35468012046e158a49" },
+    .@"26.04-root" = .{ .fingerprint = "07c424210f5d", .digest = "sha256:2b5215a66bda9f1fa5c1ba14871e9a04acc064abee6fea93e64af2eb8b102262" },
+    .@"26.04-runner" = .{ .fingerprint = "a5f3025da712", .digest = "sha256:99c31ce9f2a2df2fcdfd47c6ae45ed3e6a52257125f8c9d69458edfca9a86048" },
 };
 
 /// One variant's image: the fingerprint the image was built for (provisioned.zig, `fingerprint`;
