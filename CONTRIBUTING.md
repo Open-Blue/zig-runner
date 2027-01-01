@@ -215,7 +215,6 @@ A step in a workflow is mostly one script in `.github/scripts/`, so you can run 
 | `e2e` | queue | The built runner against GitHub, Gitea and Forgejo |
 | `release` | pull requests, queue, tags | The binaries and the image; a tag publishes them |
 | `security`, `codeql` | pull requests, weekly | Secrets, dependencies and known mistakes |
-| `store model` | changes to the layer store, weekly | The store's locking, with SPIN |
 | `analysis` | nightly; shorter and without stress on pull requests that change the code | Fuzzing, Valgrind, races, stress |
 | `compare` | weekly | Our answers against other implementations' |
 
