@@ -2,7 +2,7 @@ name: zig-runner
 
 services:
   runner:
-    image: ${ZIG_RUNNER_IMAGE:-ghcr.io/open-blue/zig-runner:v1.5.0@sha256:ad503733cdf73e8a388ee2f1bfe0380b66f98273adf0dc9eb73637d15027ef57}
+    image: ${ZIG_RUNNER_IMAGE:-ghcr.io/open-blue/zig-runner:v2.0.0@sha256:a21e2fac8fce8c30611dfed91ceebf06deec1fe4512bef1a8a8090969502f12c}
     env_file: runner.env
     environment:
       RUNNER_NATIVE_CGROUP: self
