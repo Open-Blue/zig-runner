@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Added
+body: 'Machines that share a coordinator send new jobs where there is room: a busy one holds back while a heavy job would wait there and could start on another.'
+time: 2027-01-01T17:00:00.000000-05:00
+custom:
+    PR: "1076"

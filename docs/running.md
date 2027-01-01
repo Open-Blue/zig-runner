@@ -285,6 +285,11 @@ of them. Two options do better.
 **Wake as few as possible.** The scaler can also listen to the machines. It then starts one machine
 at a time, only when none awake has room, and lets one that is not needed reach its idle exit.
 
+**Send jobs where there is room.** With the same set-up, a machine that is busy takes no new job
+while the heaviest job it knows would have to wait there and could start at once on another machine
+that is awake. Once that one is full too, both take jobs again. A job that a machine already has
+never moves.
+
 1. On the scaler, set `SCALE_LISTEN` to a private address and port, and `SCALE_CLUSTER_KEYS_FILE` to
    a file with one line for each machine: its rule's name, then a key from `openssl rand -hex 32`.
 2. On each machine, set `RUNNER_CLUSTER_COORDINATOR=http://ADDRESS:PORT`, and
