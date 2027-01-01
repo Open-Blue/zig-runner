@@ -14347,7 +14347,7 @@ test "native cache volumes: kept between jobs, apart by scope, Zig's local cache
         "stdout] new-generation",
         "Zig global cache seeded from Zig 0.0.1",
     });
-    const zig_local = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/zig-local", .{cfg.store});
+    const zig_local = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/{s}", .{ cfg.store, volumes.zig_local_part });
     try std.testing.expectEqualStrings("second\n", try std.Io.Dir.cwd().readFileAlloc(
         io,
         try std.fmt.allocPrint(arena, "{s}/gen-1/mark", .{zig_local}),
@@ -14419,7 +14419,7 @@ test "native cache volumes: another job's set-up never takes Zig's local cache f
     // Job A builds, which takes the cache past its 1 MB limit, and waits.
     var job_a: ZigLocalBuilder = .{ .cfg = cfg, .caches = caches };
     const thread = try std.Thread.spawn(.{}, ZigLocalBuilder.run, .{&job_a});
-    const vol = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/zig-local", .{cfg.store});
+    const vol = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/repo/{s}", .{ cfg.store, volumes.zig_local_part });
     const built = try std.fmt.allocPrint(arena, "{s}/gen-0/o/h/test", .{vol});
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 120_000;
     while (true) {
@@ -14867,7 +14867,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     const seeds_dir = try std.fmt.allocPrint(arena, "{s}/seeds", .{store});
     // Each volume's tree; the runner's own bookkeeping beside them (`.lock`, `.size`) is its own.
     var before_volumes: std.ArrayList(TreeSum) = .empty;
-    for ([_][]const u8{ "npm", "zig-packages", "zig-local", "zig-builtin", "node-compile-cache" }) |name|
+    for ([_][]const u8{ "npm", "zig-packages", volumes.zig_local_part, "zig-builtin", "node-compile-cache" }) |name|
         try before_volumes.append(arena, try TreeSum.of(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ volumes_dir, name })));
     // The tool cache is a volume per image.
     const tool_dir = try std.fmt.allocPrint(arena, "{s}/toolcache", .{volumes_dir});

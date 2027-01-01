@@ -332,8 +332,12 @@ pub fn component(arena: Allocator, part: []const u8) ![]const u8 {
     return out;
 }
 
+/// Zig's local cache's part of a key. `-2`: in `zig-local`, v1.4.0 and v1.5.0 kept what a command
+/// Zig ran (cargo, make) had taken for built and was not, and Zig never checks an entry again.
+pub const zig_local_part = "zig-local-2";
+
 /// The part of a key under a scope that holds the job containers' named volumes: no cache volume
-/// is called so (`set_up.package_cache_dirs`, `zig-local`, `zig-builtin`).
+/// is called so (`set_up.package_cache_dirs`, `zig_local_part`, `zig-builtin`).
 const named_part = "named";
 
 /// The key of a job container's named volume `name` (`volumes: - name:/path`):
@@ -1009,7 +1013,7 @@ pub fn plan(
         // Shared only between the jobs the runner vouches for (`set_up.zigLocalShared`): Zig
         // runs what it finds there without checking it.
         if (std.mem.eql(u8, scope, "repo")) {
-            const key = [_][]const u8{ repo_owner, repo_name, scope, "zig-local" };
+            const key = [_][]const u8{ repo_owner, repo_name, scope, zig_local_part };
             const keyed = if (as_runner)
                 try std.mem.concat(arena, []const u8, &.{ &key, &.{job_steps.runner_user} })
             else
@@ -1511,6 +1515,8 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     try std.testing.expect(untrusted_cargo.cargo_slot == null);
     untrusted_cargo.release(io);
     try std.testing.expect(trusted.zig_local_roll != null);
+    // Not what v1.5.0 and older kept.
+    try std.testing.expect(std.mem.endsWith(u8, trusted.zig_local_roll.?, "/volumes/o/r/repo/zig-local-2/runner"));
     try std.testing.expectEqualStrings("/home/runner/.cache/zig/b", trusted.zig_builtin.?.at);
     try std.testing.expect(std.mem.endsWith(u8, trusted.zig_builtin.?.host, "/runner"));
     try std.testing.expectEqual(@as(usize, 1), trusted.seeds.items.len);
