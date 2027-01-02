@@ -789,6 +789,7 @@ fn planText(b: *Backend, text: []const u8, context: ?*layer_view.View, o: BuildO
         .materials_arena = arena,
     };
     planning.context_iface.today = b.today;
+    planning.context_iface.share = try std.fmt.allocPrint(arena, "{s}/{s}", .{ b.repository, b.share });
     const p = switch (try dockerfile.planTarget(arena, ins, planning.bases(), o.build_args, planning.ctx(), o.target)) {
         .ok => |p| p,
         .refused => |r| {
@@ -1231,9 +1232,8 @@ const GivenSecrets = struct {
 };
 
 /// A RUN's cache mounts (`dockerfile.CacheMount`) as binds over `binds`: each a cache volume of
-/// the job's repository in its trust scope (`volumes.buildCacheKey`, the scope its layers are
-/// kept in), held as its `sharing` says in `held` until the RUN ends, nosuid and nodev, and
-/// evicted as every cache volume is (least recently used, past `RUNNER_NATIVE_VOLUMES_MAX_MB`).
+/// the job's repository, trust scope and pull request (`volumes.buildCacheKey`), held as its
+/// `sharing` says in `held` until the RUN ends, nosuid and nodev, and evicted as every cache volume is (least recently used, past `RUNNER_NATIVE_VOLUMES_MAX_MB`).
 /// Its root is given the mount's `uid`, `gid` and `mode` on each RUN, as BuildKit makes one; on
 /// a rootless runner every id is the job's one, so only the mode is.
 fn cacheBinds(
@@ -1255,7 +1255,7 @@ fn cacheBinds(
         if (mapped and (m.uid >= Backend.ids_per_slot or m.gid >= Backend.ids_per_slot))
             return .{ .refused = try std.fmt.allocPrint(arena, "the RUN's cache mount at {s} is owned " ++
                 "by {d}:{d}, past the {d} ids a job has", .{ m.target, m.uid, m.gid, Backend.ids_per_slot }) };
-        const key = volumes.buildCacheKey(arena, b.repository, b.scope, m.id) catch |e| switch (e) {
+        const key = volumes.buildCacheKey(arena, b.repository, b.scope, b.share, m.id) catch |e| switch (e) {
             error.NoRepository => return .{ .refused = "a RUN's cache mount is kept per repository, " ++
                 "and the job names none" },
             else => return e,

@@ -8,7 +8,8 @@
 //! format, the job's trust scope (`Backend.scope`) and how ids are mapped into a key of the layer
 //! store's: a job the runner does not vouch for, or a vouched fork's pull request, builds its own
 //! layers and never leaves one a trusted job takes, as `Backend.below` keeps a step's layers apart,
-//! and neither do a root and a rootless runner's jobs meet. A build layer's files have the image's
+//! and neither do a root and a rootless runner's jobs meet. A RUN's key also holds the repository and
+//! the pull request (`dockerfile.Context.share`). A build layer's files have the image's
 //! ids (`docker_action.unshift`), not a job's range, so one layer serves every slot.
 
 const std = @import("std");

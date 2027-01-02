@@ -8,7 +8,8 @@
 //! uv's project environment inside uv's volume. Each lives under the store at
 //! `volumes/<owner>/<repository>/<scope>/<name>[/<image>][/runner]`, so the `repo` and
 //! `untrusted` scopes of `set_up.packageCacheScope` are separate directory trees: an untrusted
-//! job can plant nothing a trusted one reads.
+//! job can plant nothing a trusted one reads. In `untrusted` a name starts with the pull request or
+//! the event whose jobs share it (`set_up.sharedPrefix`).
 //!
 //! BuildKit's sharing modes are kept with an flock on `<volume>.lock` beside each volume, held for
 //! the job: `shared` (BuildKit's default, and every volume's here) takes it shared, so jobs use a
@@ -360,16 +361,16 @@ pub fn namedKey(arena: Allocator, repository: []const u8, scope: []const u8, nam
 const build_cache_part = "buildkit";
 
 /// The key of a Dockerfile RUN's cache mount `id` (`--mount=type=cache,id=...`):
-/// `<owner>/<repository>/<scope>/buildkit/<id>`. BuildKit's caches are the builder's, one
-/// namespace for every build; here, as a named volume's, an id is the repository's in its trust
+/// `<owner>/<repository>/<scope>/<share>buildkit/<id>` (`share` is `set_up.sharedPrefix`).
+/// BuildKit's caches are the builder's, one namespace for every build; here, as a named volume's, an id is the repository's in its trust
 /// scope, so no other repository's build, nor an untrusted build of this one, can plant what a
 /// trusted build runs or ships. An id is one part of the key (`component`), so `a/b` and `a-b`
 /// are one cache.
-pub fn buildCacheKey(arena: Allocator, repository: []const u8, scope: []const u8, id: []const u8) ![]const []const u8 {
+pub fn buildCacheKey(arena: Allocator, repository: []const u8, scope: []const u8, share: []const u8, id: []const u8) ![]const []const u8 {
     if (repository.len == 0) return error.NoRepository;
     var parts = std.mem.splitScalar(u8, repository, '/');
     const repo_owner = parts.next().?;
-    return arena.dupe([]const u8, &.{ repo_owner, parts.rest(), scope, build_cache_part, id });
+    return arena.dupe([]const u8, &.{ repo_owner, parts.rest(), scope, try std.mem.concat(arena, u8, &.{ share, build_cache_part }), id });
 }
 
 /// A job container's named volume (`namedKey`), made if missing, held for the job as a cache
@@ -963,10 +964,12 @@ pub fn plan(
     var repo_parts = std.mem.splitScalar(u8, repo, '/');
     const repo_owner = repo_parts.next().?;
     const repo_name = repo_parts.rest();
+    const shared = try set_up.sharedPrefix(arena, scope, job.github);
     for (set_up.package_cache_dirs, used, 0..) |d, u, i| {
         if (!u) continue;
         var key: std.ArrayList([]const u8) = .empty;
-        try key.appendSlice(arena, &.{ repo_owner, repo_name, scope, d.name });
+        const name = try std.mem.concat(arena, u8, &.{ shared, d.name });
+        try key.appendSlice(arena, &.{ repo_owner, repo_name, scope, name });
         // The tool cache holds binaries built for one image: one per image, by name.
         if (std.mem.eql(u8, d.name, "toolcache")) try key.append(arena, job_steps.imageName(job_image));
         if (as_runner) try key.append(arena, job_steps.runner_user);
@@ -1012,15 +1015,13 @@ pub fn plan(
     });
 
     const built = try set_up.builtPrefix(arena, scope, job.github);
-    // Its mount is in every layer's key: a pull request's job without Zig shares its layers instead.
-    const zig_built = if (std.mem.eql(u8, scope, "repo") or set_up.usesZig(job)) built else null;
     if (opts.zig_local_cache) {
         try p.early_env.append(arena, .{
             .name = "ZIG_LOCAL_CACHE_DIR",
             .value = set_up.zigLocalCacheEnv(as_runner, opts.zig_local_cache_max_mb),
         });
         // Zig runs what it finds there without checking it, so not every job shares it.
-        if (zig_built) |prefix| {
+        if (built) |prefix| {
             const local_part = try std.mem.concat(arena, u8, &.{ prefix, zig_local_part });
             const key = [_][]const u8{ repo_owner, repo_name, scope, local_part };
             const keyed = if (as_runner)
@@ -1534,14 +1535,9 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
         const base = try std.fmt.allocPrint(arena, "/volumes/o/r/untrusted/pr-{s}-", .{number});
         for ([_]?[]const u8{ pr.cargo_slot, pr.zig_local_roll, if (pr.zig_builtin) |b| b.host else null }) |kept|
             try std.testing.expect(std.mem.indexOf(u8, kept orelse return error.NotKept, base) != null);
+        for (pr.binds.items) |b|
+            try std.testing.expect(std.mem.indexOf(u8, b.host, base) != null);
     }
-    var no_zig = testing.testJob(&.{testing.testStep("make")});
-    no_zig.github.repository = "o/r";
-    no_zig.github.event_name = "pull_request";
-    no_zig.github.ref = "refs/pull/7/merge";
-    var bare = try plan(arena, io, store, cargo_opts, "untrusted", no_zig, job_steps.default_image, true, false, null);
-    defer bare.release(io);
-    for (bare.binds.items) |b| try std.testing.expect(std.mem.indexOf(u8, b.host, "/pr-7-") == null);
     try std.testing.expect(trusted.zig_local_roll != null);
     // Not what v1.5.0 and older kept.
     try std.testing.expect(std.mem.endsWith(u8, trusted.zig_local_roll.?, "/volumes/o/r/repo/zig-local-2/runner"));

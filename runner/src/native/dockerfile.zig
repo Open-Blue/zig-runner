@@ -661,6 +661,9 @@ pub const Context = struct {
     work: words.Work = .{},
     /// The day a RUN's layer is of (`Backend.today`), as what it installed gets old.
     today: u64 = 0,
+    /// Which jobs share its RUNs' layers (repository, `set_up.sharedPrefix`): what one fetched came over its job's
+    /// network, and its cache mounts are those jobs' own.
+    share: []const u8 = "",
 };
 
 pub const Fetched = struct { file: []const u8, digest: [64]u8 };
@@ -1115,7 +1118,8 @@ const Planner = struct {
                     // A RUN's result depends on the build arguments it sees, as BuildKit keys it.
                     // What it fetches is in no key, so its layer is used for a day only.
                     const day = try std.fmt.allocPrint(arena, "{d}", .{p.context.today});
-                    reads = try arena.dupe(u8, &listDigest(&.{ &listDigest(run_env.items), day }));
+                    const env_key = listDigest(run_env.items);
+                    reads = try arena.dupe(u8, &listDigest(&.{ &env_key, day, p.context.share }));
                 },
                 .copy, .add => {
                     const c = try p.copy(&st, x, scope, froms, s);
@@ -2876,6 +2880,14 @@ test "plan: a RUN's cache mounts, taken off its command, in its key but never it
     // The same command without the mount is another layer: what is bound in is part of the key.
     try std.testing.expectEqual(0, steps[4].op.run.mounts.len);
     try std.testing.expect(!std.mem.eql(u8, &steps[1].key, &steps[4].key));
+
+    // Jobs that share no caches share no RUN's layer either, and share what comes before it.
+    const text = "FROM a\nCOPY x /x\nRUN make";
+    const own = (try planOf(arena, text, &f, &c)).stages[0].steps;
+    c.iface.share = "pr-7-";
+    const pr = (try planOf(arena, text, &f, &c)).stages[0].steps;
+    try std.testing.expectEqualStrings(&own[0].key, &pr[0].key);
+    try std.testing.expect(!std.mem.eql(u8, &own[1].key, &pr[1].key));
 }
 
 test "plan: a RUN's secret mounts, as BuildKit's frontend reads them, keyed on what is written and never a value" {

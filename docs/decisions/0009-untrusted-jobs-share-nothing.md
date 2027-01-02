@@ -23,11 +23,14 @@ processes. A rootless runner refuses it, because there a step's root is the runn
 
 ## What follows
 
-- Zig's local cache and cargo's `target/` are run by later jobs unchecked. Untrusted jobs share them
-  only within one pull request (`set_up.builtPrefix`), as GitHub scopes its cache. The merge queue's
-  jobs get neither: `main` must not pass on what a pull request left there.
+- Most tools run what they find in a cache unchecked. Untrusted jobs share caches only within one
+  pull request, as GitHub scopes its cache, or within one other event, such as the merge queue
+  (`set_up.sharedPrefix`). `main` must not pass on what a pull request left there. The layer of
+  a Dockerfile's `RUN` counts as one: it holds what came over that job's network.
+- Zig's local cache and cargo's `target/` are kept for no untrusted job but a pull request's
+  (`set_up.builtPrefix`).
 - Any new place that jobs share, or that remembers something about them, must be split by scope.
-- Untrusted jobs of one repository share a scope with each other. So they get no named volumes,
-  where one fork could leave files for the next, and no host paths, published ports or devices.
+- Untrusted jobs get no named volumes, where one could leave files for the next, and no host paths,
+  published ports or devices.
 - `expectUntrustedLeavesTrustedAlone` in [Backend.zig](../../runner/src/native/Backend.zig) plays a
   hostile job against every shared place. Add new ones there.
