@@ -37,6 +37,8 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read # to check out the code
+    env:
+      ZIG_RUNNER_PRIORITY: low # the builds beside it come first
     strategy:
       fail-fast: false
       matrix:
@@ -161,6 +163,7 @@ jobs:
       contents: read # to check out the code
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         part: ${{ fromJSON(github.event_name == 'pull_request' && '["1/1"]' || '["1/2", "2/2"]') }}
     steps:
@@ -226,6 +229,7 @@ jobs:
       contents: read # to check out the code
     strategy:
       fail-fast: false
+      max-parallel: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       matrix:
         include:
           - { arch: x86_64, runs-on: ubuntu-26.04 }
@@ -407,6 +411,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 3 # GitHub runs 20 of our jobs at once, and starts this at any hour
       matrix:
         part: [1, 2, 3, 4]
         arch: [x86_64, arm64]
@@ -444,6 +449,7 @@ jobs:
       contents: read # to check out the code
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - { arch: x86_64, runner: ubuntu-26.04 }
