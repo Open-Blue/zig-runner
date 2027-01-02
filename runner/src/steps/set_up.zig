@@ -1004,8 +1004,8 @@ pub fn packageCacheScope(
 /// What starts the names of the volumes that keep what a job in `scope` compiled, which later jobs
 /// run unchecked, or null for a job that leaves them nothing. The jobs of the `repo` scope share
 /// theirs; a pull request's are its own. The merge queue's are nobody's: it must not merge on what a
-/// pull request built. Nor are those of any other event on a pull request (`pull_request_target`),
-/// which may hold secrets. The forge writes the event and the ref.
+/// pull request built. Nor are those of any other event on a pull request: `pull_request_target`
+/// runs the base branch's workflow. The forge writes the event and the ref.
 pub fn builtPrefix(arena: Allocator, scope: []const u8, github: job_mod.Github) !?[]const u8 {
     if (std.mem.eql(u8, scope, "repo")) return "";
     if (!std.mem.eql(u8, github.event_name, "pull_request")) return null;

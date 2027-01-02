@@ -228,7 +228,10 @@ fn openWaiting(
     // Until the lock is on the file the path names: an eviction removes the file once it has the
     // volume away, and can take the directory it is in (`evict.nested`).
     var lock = while (true) {
-        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(dir).?);
+        std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(dir).?) catch |e| switch (e) {
+            error.FileNotFound => continue,
+            else => return e,
+        };
         const f = Store.lockBeside(arena, io, lock_path) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => return e,
@@ -563,7 +566,10 @@ pub fn openNamedWaiting(
     // volume (`Volume.discard`).
     var turns: u32 = 0;
     while (turns < 64) : (turns += 1) {
-        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(dir).?);
+        std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(dir).?) catch |e| switch (e) {
+            error.FileNotFound => continue,
+            else => return e,
+        };
         const f = Store.lockBeside(arena, io, lock_path) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => return e,

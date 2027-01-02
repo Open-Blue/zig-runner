@@ -483,7 +483,7 @@ fn capped(arena: Allocator, io: std.Io, root: []const u8, entries: []Entry, max:
     for (entries) |e| built +|= if (e.pull_request) e.bytes else 0;
     for (entries) |e| {
         if (built <= max / 2 or !synced.* or (evicted and budget.late())) break;
-        if (!e.pull_request or e.private or !evictEntry(arena, io, root, e, synced)) continue;
+        if (!e.pull_request or e.private or e.measured_s == 0 or !evictEntry(arena, io, root, e, synced)) continue;
         built -|= e.bytes;
         total -|= e.bytes;
         evicted = true;
@@ -1726,6 +1726,19 @@ test "native eviction: what pull requests built keeps to half the cap though use
         try testing.expectEqual(f.there(d), isDir(std.fs.path.dirname(d).?));
     }
     try testing.expectEqual(@as(u32, 2), left);
+}
+
+test "native eviction: what a pull request built stays while its size is not known" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const arena = f.arena();
+    const new = try f.scoped("untrusted", "pr-7-zig-local", 6000, 2);
+    const big = try f.scoped("untrusted", "pr-8-zig-local", 6000, 1);
+    try std.Io.Dir.cwd().deleteFile(testing.io, try std.fmt.allocPrint(arena, "{s}.size", .{new}));
+    var synced = true;
+    const budget: Budget = .init(testing.io, 1000);
+    try testing.expect(capped(arena, testing.io, f.s.root, try listVolumes(arena, testing.io, f.s.root), 2000, 0, .{}, &budget, &synced, "volumes"));
+    try testing.expect(f.there(new) and !f.there(big));
 }
 
 test "native eviction: what a pull request built is measured once its job let go, however soon after the last time" {
