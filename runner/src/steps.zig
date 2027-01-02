@@ -697,6 +697,8 @@ pub const Options = struct {
     /// Pull the pre-provisioned default image where this build pins one, instead of provisioning
     /// (`RUNNER_PROVISIONED_IMAGE`); `provisioned_pins` is what it pins (tests give their own).
     provisioned_image: bool = true,
+    /// For `warmNative`: update an image provisioned here that was not checked for a day.
+    update_image: bool = false,
     provisioned_pins: @import("steps/provisioned.zig").Pins = @import("steps/provisioned.zig").pinned,
     /// Key under which output lines are written to the sink.
     sink_job_id: u64 = 0,
@@ -1138,6 +1140,7 @@ pub fn warmNative(
         .provision = provision,
         .as_runner = provision and opts.step_user == .runner,
         .seeds = if (opts.package_caches) opts.zig_seeds else &.{},
+        .update_image = opts.update_image,
     }, err_msg);
 }
 

@@ -286,11 +286,31 @@ pub const Tools = struct {
     }
 };
 
+const upgrade_packages = "DEBIAN_FRONTEND=noninteractive " ++
+    "apt-get upgrade -y -qq --with-new-pkgs --no-install-recommends >/dev/null";
+
+/// `provisionScript` as the runner runs it itself: a package list that cannot be fetched fails it, or
+/// the image would lack Ubuntu's fixes and nobody would know. Not in the script, which the published
+/// image's tag is a hash of.
+pub fn strictly(arena: Allocator, script: []const u8) ![]const u8 {
+    const conf = "/etc/apt/apt.conf.d/99zig-runner-strict";
+    return std.mem.concat(arena, u8, &.{
+        "echo 'APT::Update::Error-Mode \"any\";' > " ++ conf ++ " && ", script, " && rm " ++ conf,
+    });
+}
+
+/// Brings an image provisioned earlier up to date (`Backend.provision`), or exits with
+/// `up_to_date_code`. A package list that cannot be fetched is an error: apt only warns by default,
+/// and would then find nothing to upgrade.
+pub const update_script = "before=$(dpkg-query -W) && apt-get update -qq -o APT::Update::Error-Mode=any && " ++
+    upgrade_packages ++ " && rm -rf /var/lib/apt/lists/* && " ++
+    "{ [ \"$before\" != \"$(dpkg-query -W)\" ] || exit " ++ std.fmt.comptimePrint("{d}", .{up_to_date_code}) ++ "; }";
+pub const up_to_date_code = 10;
+
 /// The release's packages and tools installed, on its image: the root variant's whole script.
 /// The image's own packages are upgraded first: Ubuntu publishes fixes sooner than images with them.
 fn installScript(comptime r: ubuntu.Release) []const u8 {
-    return "apt-get update -qq && DEBIAN_FRONTEND=noninteractive " ++
-        "apt-get upgrade -y -qq --with-new-pkgs --no-install-recommends >/dev/null && " ++
+    return "apt-get update -qq && " ++ upgrade_packages ++ " && " ++
         "DEBIAN_FRONTEND=noninteractive " ++
         "apt-get install -y -qq --no-install-recommends " ++ packageList(r) ++
         " >/dev/null && rm -rf /var/lib/apt/lists/* && " ++ Tools.of(r).script();

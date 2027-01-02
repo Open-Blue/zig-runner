@@ -375,6 +375,13 @@ cargo_fill: bool = false,
 seed_ids: std.ArrayList([]const u8) = .empty,
 /// Tests: the Zig cache seed's build, in place of downloading and running a Zig release.
 test_seed_script: ?[]const u8 = null,
+/// Tests: run instead of `set_up.update_script`.
+test_update_script: ?[]const u8 = null,
+/// An image provisioned here is updated first when it was last checked this long ago: the oldest a
+/// job takes, or a day (`Warm.update_image`).
+image_max_age_s: i64 = provisioned.Kept.oldest_s,
+/// When the next daily update is due, of the images this has provisioned or found.
+image_due_in_s: ?u64 = null,
 /// The pool's pre-warm, which builds a seed a job found missing (`seeds`); null without one.
 seed_builds: ?*SeedBuilds = null,
 /// Tests: see `Config.test_exec`.
@@ -533,6 +540,8 @@ pub const Config = struct {
     seed_builds: ?*SeedBuilds = null,
     /// Tests: see `Backend.test_seed_script`.
     test_seed_script: ?[]const u8 = null,
+    /// Tests: see `Backend.test_update_script`.
+    test_update_script: ?[]const u8 = null,
     /// Tests: see `Backend.volume_seed_limit_ms` and `Backend.test_volume_seed`.
     test_volume_seed_limit_ms: ?u64 = null,
     test_volume_seed: ?[]const u8 = null,
@@ -1397,6 +1406,7 @@ pub fn initWhy(arena: Allocator, io: std.Io, gpa: Allocator, cfg: Config, why: *
         .gate = cfg.gate,
         .seed_builds = cfg.seed_builds,
         .test_seed_script = cfg.test_seed_script,
+        .test_update_script = cfg.test_update_script,
         .test_exec = cfg.test_exec,
         .stall = if (builtin.is_test and cfg.test_memory_dir.len > 0)
             .init(cfg.test_memory_dir, cfg.cgroup.memory_stall_ms, cfg.cgroup.memory_stall_pct)
@@ -3737,6 +3747,7 @@ const Warm = struct {
     /// The step user is the runner user, not root (`Options.step_user`).
     as_runner: bool,
     seeds: []const config.ZigSeed = &.{},
+    update_image: bool = false,
 };
 
 /// Where a fetched action's repository is: the layer whose directory holds it, and its commit.
@@ -3753,6 +3764,8 @@ pub const Warmed = struct {
     seeds_found: u32 = 0,
     /// Why the last seed that was not made was not, for the log; the job would build it itself.
     seed_failure: ?[]const u8 = null,
+    /// When an image provisioned here is to be looked at again, if one is.
+    image_due_in_s: ?u64 = null,
 };
 
 /// The pull, the provisioning and the Zig cache seeds that every job with no `container:` makes
@@ -3767,9 +3780,11 @@ pub fn warm(b: *Backend, w: Warm, err_msg: *[]const u8) !Warmed {
     if (b.operator_rootfs.len > 0 and w.provision) {
         b.rootfs = b.operator_rootfs;
     } else {
+        if (w.update_image) b.image_max_age_s = provisioned.Kept.daily_s;
         // `image` last: its rootfs is the one the seeds are built in.
         for (w.too) |r| try b.warmImage(&out, r.image(), true, w.as_runner, err_msg);
         try b.warmImage(&out, w.image, w.provision, w.as_runner, err_msg);
+        out.image_due_in_s = b.image_due_in_s;
     }
     const started = std.Io.Clock.awake.now(b.io).toMilliseconds();
     for (w.seeds) |sd| {
@@ -5744,7 +5759,7 @@ fn fetchRootfs(
     ) else if (img.reused) |r| try std.fmt.allocPrint(arena, "Image: from the native store; {s}", .{r}) else "Image: from the native store");
     b.rootfs = img.rootfs;
     t = b.timings.since(arena, .image, t);
-    if (release) |r| b.rootfs = try b.provision(img, set_up.provisionScript(r, as_runner), err_msg);
+    if (release) |r| b.rootfs = try b.provision(img, try set_up.strictly(arena, set_up.provisionScript(r, as_runner)), err_msg);
     _ = b.timings.since(arena, .provision, t);
     return img;
 }
@@ -6639,11 +6654,14 @@ fn pullInto(
     return oci.pull(arena, gpa, io, store, req, why);
 }
 
-/// The default image provisioned (`set_up.provisionScript`), in one cached exec: a native step
-/// on the pulled image, its layer keyed by the image, the script and its env
-/// (`Store.KeyHasher`) and flattened onto the image (`ImageStore.flatten`), so it runs once per
+/// The default image provisioned (`set_up.provisionScript`), in one exec: a native step on the
+/// pulled image, its layer flattened onto the image (`ImageStore.flatten`), so it runs once per
 /// store. The provisioned rootfs is a whole tree with the image's ids, shared across slots and
 /// across stores' keys, not one of the stacked layers with a record.
+///
+/// Its packages are then kept up to date (`provisioned.Kept`): an update that changed any makes a
+/// new tree, and the record beside the first (`<key>.current`) names the newest. Jobs under way
+/// keep theirs.
 fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const u8) ![]const u8 {
     const arena = b.arena;
     var env: std.ArrayList([]const u8) = .empty;
@@ -6667,8 +6685,87 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
     kh.core(ph.final(), script, vars.items);
     const key_hex = Store.hex(kh.final());
     const key: []const u8 = &key_hex;
+    const record = try std.fmt.allocPrint(arena, "{s}/rootfs/{s}.current", .{ b.store_cfg.root, key });
+    const kept = try b.freshTree(record) orelse kept: {
+        // One runner at a time makes or updates it; the others find what it made.
+        const lock = try ImageStore.lockDir(arena, b.io, record, 2);
+        defer lock.close(b.io);
+        if (try b.freshTree(record)) |k| break :kept k;
+        const k = try b.keptTree(record) orelse
+            try b.firstTree(record, key, img, script, env.items, err_msg);
+        if (k.dueIn(b.nowS(), b.image_max_age_s) > 0) break :kept k;
+        break :kept try b.updateTree(record, k, env.items);
+    };
+    try b.notes.append(arena, try std.fmt.allocPrint(arena, "Provisioned: the native layer {s}, packages checked for updates {s}", .{
+        kept.tree[0..12], try kept.age(arena, b.nowS()),
+    }));
+    const due = kept.dueIn(b.nowS(), provisioned.Kept.daily_s);
+    b.image_due_in_s = @min(b.image_due_in_s orelse due, due);
+    return std.fmt.allocPrint(arena, "{s}/rootfs/{s}/rootfs", .{ b.store_cfg.root, kept.tree });
+}
+
+fn nowS(b: *const Backend) i64 {
+    return std.Io.Clock.real.now(b.io).toSeconds();
+}
+
+/// `keptTree`, when no update of it is due.
+fn freshTree(b: *Backend, record: []const u8) !?provisioned.Kept {
+    const kept = try b.keptTree(record) orelse return null;
+    return if (kept.dueIn(b.nowS(), b.image_max_age_s) > 0) kept else null;
+}
+
+/// The tree `record` names, held for the job, or null when there is none.
+fn keptTree(b: *Backend, record: []const u8) !?provisioned.Kept {
+    const text = std.Io.Dir.cwd().readFileAlloc(b.io, record, b.arena, .limited(256)) catch |e| switch (e) {
+        error.Canceled, error.OutOfMemory => return e,
+        else => return null,
+    };
+    const kept = provisioned.Kept.parse(text) orelse return null;
+    const store: ImageStore = .{ .root = b.store_cfg.root };
+    const lock = try store.hold(b.arena, b.io, "rootfs", kept.tree) orelse return null;
+    try b.holdLock(lock);
+    return kept;
+}
+
+fn holdLock(b: *Backend, lock: std.Io.File) !void {
+    b.held.append(b.arena, lock) catch |e| {
+        lock.close(b.io);
+        return e;
+    };
+}
+
+/// Written under the record's lock. One that cannot be written costs the next job the work again.
+fn keepTree(b: *Backend, record: []const u8, kept: provisioned.Kept) error{Canceled}!void {
+    writeKept(b.io, record, kept) catch |e| {
+        if (e == error.Canceled) return error.Canceled;
+        logfmt.warn("image_record_not_written", "err={t}", .{e});
+    };
+}
+
+fn writeKept(io: std.Io, record: []const u8, kept: provisioned.Kept) !void {
+    var buf: [128]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{s} {d} {d}\n", .{ kept.tree, kept.checked_s, kept.tried_s });
+    var out = try std.Io.Dir.cwd().createFileAtomic(io, record, .{ .replace = true });
+    defer out.deinit(io);
+    try out.file.writeStreamingAll(io, text);
+    try out.replace(io);
+}
+
+/// The image provisioned from nothing. One that is there with no record of its day (an older
+/// runner's, or the newest was evicted) is taken, its day unknown, so it is updated at once.
+fn firstTree(
+    b: *Backend,
+    record: []const u8,
+    key: []const u8,
+    img: oci.Image,
+    script: []const u8,
+    env: []const []const u8,
+    err_msg: *[]const u8,
+) !provisioned.Kept {
+    const arena = b.arena;
     const started = std.Io.Clock.awake.now(b.io).toMilliseconds();
-    var p: Provision = .{ .b = b, .img = img, .script = script, .env = env.items };
+    const began_s = b.nowS();
+    var p: Provision = .{ .b = b, .lower = img.rootfs, .script = script, .env = env };
     const store: ImageStore = .{ .root = b.store_cfg.root };
     // Under `rootfs/`, not `layers/`: a provisioned rootfs is a whole tree with the image's
     // ids, not a stacked layer with a record, and `Store.collect` must not take it for a broken
@@ -6680,25 +6777,68 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
         });
         return error.BaseContainerFailed;
     };
-    b.held.append(arena, made.lock) catch |e| {
-        made.lock.close(b.io);
-        return e;
-    };
-    try b.notes.append(arena, if (made.made) try std.fmt.allocPrint(
-        arena,
-        "Provisioned natively in {d} ms (layer {s})",
-        .{ std.Io.Clock.awake.now(b.io).toMilliseconds() - started, key[0..12] },
-    ) else try std.fmt.allocPrint(arena, "Provisioned: the native layer {s}, made before", .{key[0..12]}));
-    return std.fmt.allocPrint(arena, "{s}/rootfs", .{made.dir});
+    try b.holdLock(made.lock);
+    const kept: provisioned.Kept = .{ .tree = try arena.dupe(u8, key), .checked_s = if (made.made) began_s else 0 };
+    if (made.made) {
+        try b.notes.append(arena, try std.fmt.allocPrint(arena, "Provisioned natively in {d} ms", .{
+            std.Io.Clock.awake.now(b.io).toMilliseconds() - started,
+        }));
+        try b.keepTree(record, kept);
+    }
+    return kept;
 }
 
-/// The provisioning step, run in the job's sandbox on the pulled image and flattened into the
-/// directory `ImageStore.ensure` publishes.
+/// `old` with its packages updated (`set_up.update_script`), or `old` itself when they are the
+/// newest already, or when that cannot be found out: the job runs on what there is, and says so.
+fn updateTree(b: *Backend, record: []const u8, old: provisioned.Kept, env: []const []const u8) !provisioned.Kept {
+    const arena = b.arena;
+    const began_s = b.nowS();
+    var kh: Store.KeyHasher = .plain("an updated provisioning");
+    kh.field(old.tree);
+    kh.int(std.math.lossyCast(u64, std.Io.Clock.real.now(b.io).toMilliseconds()));
+    const key = try arena.dupe(u8, &Store.hex(kh.final()));
+    const store: ImageStore = .{ .root = b.store_cfg.root };
+    var p: Provision = .{
+        .b = b,
+        .lower = try std.fmt.allocPrint(arena, "{s}/rootfs/{s}/rootfs", .{ b.store_cfg.root, old.tree }),
+        .script = b.test_update_script orelse set_up.update_script,
+        .env = env,
+        .update = true,
+    };
+    var kept = old;
+    if (store.ensure(arena, b.io, "rootfs", key, .{ .ptr = &p, .makeFn = Provision.make })) |made| {
+        try b.holdLock(made.lock);
+        kept = .{ .tree = key, .checked_s = began_s };
+        try b.notes.append(arena, "Provisioned: the default image's packages were updated");
+    } else |e| switch (e) {
+        error.Canceled => return e,
+        error.UpToDate => kept = .{ .tree = old.tree, .checked_s = began_s },
+        else => {
+            // Stopped, not failed: for the job's cancel, or a warm that gave way to a job.
+            if (b.cancel) |c| if (c.requested.load(.acquire)) return old;
+            const why = if (p.why.len > 0) p.why else @errorName(e);
+            kept.tried_s = began_s;
+            try b.notes.append(arena, try std.fmt.allocPrint(
+                arena,
+                "Provisioned: the default image's packages could not be updated ({s}); it is used as it is",
+                .{why},
+            ));
+            logfmt.warn("image_update_failed", "why={f}", .{logfmt.q(why)});
+        },
+    }
+    try b.keepTree(record, kept);
+    return kept;
+}
+
+/// The provisioning step, run in the job's sandbox on `lower` and flattened into the directory
+/// `ImageStore.ensure` publishes.
 const Provision = struct {
     b: *Backend,
-    img: oci.Image,
+    lower: []const u8,
     script: []const u8,
     env: []const []const u8,
+    /// `script` is `set_up.update_script`, which may find nothing to do.
+    update: bool = false,
     why: []const u8 = "",
 
     fn make(ptr: *anyopaque, dir: []const u8) anyerror!void {
@@ -6706,7 +6846,7 @@ const Provision = struct {
         const b = p.b;
         const arena = b.arena;
         const workdir = b.workdir;
-        b.rootfs = p.img.rootfs;
+        b.rootfs = p.lower;
         b.workdir = "/";
         defer b.workdir = workdir;
         var out: Captured = .{ .arena = arena };
@@ -6714,6 +6854,7 @@ const Provision = struct {
         const ended = try b.exec(p.script, p.env, &.{}, 0, 0, out.output());
         // The step's layer is consumed; the job's other layers, if any, stay.
         defer b.dropPushedSince(mark);
+        if (p.update and ended.failure.len == 0 and ended.code == set_up.up_to_date_code) return error.UpToDate;
         if (ended.failure.len > 0 or ended.code != 0) {
             // Its last lines: apt's own last line ("dpkg returned an error code") says little.
             p.why = try std.fmt.allocPrint(arena, "{s}{s} (exit {d})", .{ ended.failure, out.tailLines(8), ended.code });
@@ -6726,7 +6867,7 @@ const Provision = struct {
             return e;
         };
         const rootfs = try std.fmt.allocPrint(arena, "{s}/rootfs", .{dir});
-        ImageStore.flatten(arena, b.io, p.img.rootfs, top.path, rootfs) catch |e| {
+        ImageStore.flatten(arena, b.io, p.lower, top.path, rootfs) catch |e| {
             p.why = try std.fmt.allocPrint(arena, "its layer could not be flattened: {s}", .{@errorName(e)});
             return e;
         };
@@ -12019,8 +12160,9 @@ test "native provisioning: a step on the pulled image, flattened and kept under 
         std.debug.print("provision: {s}\n", .{err_msg});
         return e;
     };
-    // The last note: `init`'s about the job's cgroup come first.
-    try std.testing.expect(std.mem.indexOf(u8, b.notes.getLast(), "Provisioned natively") != null);
+    // The last notes: `init`'s about the job's cgroup come first.
+    const notes = b.notes.items;
+    try std.testing.expect(std.mem.indexOf(u8, notes[notes.len - 2], "Provisioned natively") != null);
     var root = try std.Io.Dir.cwd().openDir(std.testing.io, rootfs, .{});
     defer root.close(std.testing.io);
     const io = std.testing.io;
@@ -12034,11 +12176,183 @@ test "native provisioning: a step on the pulled image, flattened and kept under 
     try std.testing.expectEqualStrings("from the image\n", try image_root.readFileAlloc(io, "etc/marker", arena, .limited(64)));
     try std.testing.expectEqual(@as(usize, 0), b.layers.items.len);
     // Made once: a second job reuses it.
-    _ = try b.provision(pulled, script, &err_msg);
-    try std.testing.expect(std.mem.indexOf(u8, b.notes.getLast(), "made before") != null);
+    const made = b.notes.items.len;
+    try std.testing.expectEqualStrings(rootfs, try b.provision(pulled, script, &err_msg));
+    try std.testing.expectEqual(made + 1, b.notes.items.len);
     // A failing script fails with its output's last line, and leaves nothing under its key.
     try std.testing.expectError(error.BaseContainerFailed, b.provision(pulled, "echo the reason; exit 7", &err_msg));
     try std.testing.expect(std.mem.indexOf(u8, err_msg, "the reason (exit 7)") != null);
+}
+
+/// The one record of an image provisioned in `store`, its times replaced when `checked_s` is given.
+fn keptRecord(arena: Allocator, store: []const u8, checked_s: ?i64) !provisioned.Kept {
+    const io = std.testing.io;
+    const at = try std.fmt.allocPrint(arena, "{s}/rootfs", .{store});
+    var d = try std.Io.Dir.cwd().openDir(io, at, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    while (try it.next(io)) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".current")) continue;
+        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ at, e.name });
+        var kept = provisioned.Kept.parse(try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256))).?;
+        if (checked_s) |c| {
+            kept.checked_s = c;
+            kept.tried_s = 0;
+            try writeKept(io, path, kept);
+        }
+        return kept;
+    }
+    return error.NoRecord;
+}
+
+test "native provisioning: an image not checked for too long is updated into a tree of its own, and used as it is when that fails" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/prov", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const image = try server.image(arena, "test/prov:1");
+    const Job = struct {
+        rootfs: []const u8,
+        notes: []const u8,
+        version: []const u8,
+        kept: provisioned.Kept,
+        due_in_s: u64,
+
+        fn run(al: Allocator, c: Config, ref: []const u8, max_age_s: ?i64) !@This() {
+            var b = try init(al, std.testing.io, std.testing.allocator, c);
+            defer b.deinit();
+            if (max_age_s) |s| b.image_max_age_s = s;
+            var why: []const u8 = "";
+            const pulled = try b.pull(ref, null, &why);
+            const rootfs = try b.provision(pulled, "echo 1 > /version", &why);
+            const version = try std.fmt.allocPrint(al, "{s}/version", .{rootfs});
+            return .{
+                .rootfs = rootfs,
+                .notes = try std.mem.join(al, "\n", b.notes.items),
+                .version = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, version, al, .limited(64)),
+                .kept = try keptRecord(al, c.store, null),
+                .due_in_s = b.image_due_in_s.?,
+            };
+        }
+
+        fn says(j: @This(), what: []const u8) !void {
+            try std.testing.expect(std.mem.indexOf(u8, j.notes, what) != null);
+        }
+    };
+    const day = provisioned.Kept.daily_s;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    cfg.test_update_script = "echo 2 >> /version";
+
+    // Just made, and then 13 days old: a job takes it as it is.
+    const first = try Job.run(arena, cfg, image, null);
+    try std.testing.expectEqualStrings("1\n", first.version);
+    try std.testing.expect(first.kept.checked_s >= now);
+    _ = try keptRecord(arena, cfg.store, now - 13 * day);
+    const young = try Job.run(arena, cfg, image, null);
+    try std.testing.expectEqualStrings(first.rootfs, young.rootfs);
+    try young.says("packages checked for updates 13 days ago");
+
+    // The daily look updates it. The tree that jobs under way have is not touched.
+    const daily = try Job.run(arena, cfg, image, day);
+    try std.testing.expectEqualStrings("1\n2\n", daily.version);
+    try std.testing.expect(!std.mem.eql(u8, first.rootfs, daily.rootfs));
+    try std.testing.expectEqualStrings("1\n", try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        try std.fmt.allocPrint(arena, "{s}/version", .{first.rootfs}),
+        arena,
+        .limited(64),
+    ));
+    try std.testing.expect(daily.due_in_s > day - 3600 and daily.due_in_s <= day);
+    try std.testing.expectEqualStrings(daily.rootfs, (try Job.run(arena, cfg, image, null)).rootfs);
+
+    // At 14 days a job updates it itself, from the newest tree.
+    _ = try keptRecord(arena, cfg.store, now - 14 * day);
+    const old = try Job.run(arena, cfg, image, null);
+    try std.testing.expectEqualStrings("1\n2\n2\n", old.version);
+
+    // Nothing to update: the same tree, so what steps stored on it still counts, and checked now.
+    cfg.test_update_script = std.fmt.comptimePrint("echo 3 >> /version; exit {d}", .{set_up.up_to_date_code});
+    _ = try keptRecord(arena, cfg.store, now - 15 * day);
+    const same = try Job.run(arena, cfg, image, null);
+    try std.testing.expectEqualStrings(old.rootfs, same.rootfs);
+    try std.testing.expectEqualStrings("1\n2\n2\n", same.version);
+    try std.testing.expect(same.kept.checked_s >= now);
+
+    // It cannot be updated: the job has what there is, and is told. The next one does not try again.
+    cfg.test_update_script = "echo no mirror; exit 100";
+    _ = try keptRecord(arena, cfg.store, now - 20 * day);
+    const offline = try Job.run(arena, cfg, image, null);
+    try std.testing.expectEqualStrings(old.rootfs, offline.rootfs);
+    try offline.says("could not be updated (no mirror (exit 100))");
+    try std.testing.expectEqual(now - 20 * day, offline.kept.checked_s);
+    const next = try Job.run(arena, cfg, image, null);
+    try std.testing.expect(std.mem.indexOf(u8, next.notes, "could not be updated") == null);
+    try next.says("20 days ago");
+
+    // The newest was evicted: the first is there still, its packages as old as it is.
+    cfg.test_update_script = "echo 4 >> /version";
+    try std.Io.Dir.cwd().deleteTree(io, std.fs.path.dirname(old.rootfs).?);
+    const again = try Job.run(arena, cfg, image, null);
+    try std.testing.expectEqualStrings("1\n4\n", again.version);
+}
+
+test "native provisioning: the update script upgrades, finds nothing to do, or fails when a package list cannot be fetched" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const img = try testregistry.testImage(arena, "test/apt", "1", try testImageLayers(arena), "\"PATH=/apt:/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const image = try server.image(arena, "test/apt:1");
+    // apt as it is: a list it cannot fetch is an error only when asked.
+    const fake_apt =
+        \\mkdir /apt && echo 'openssl 1' > /apt/installed && echo 'openssl 2' > /apt/archive
+        \\cat > /apt/dpkg-query <<'EOF'
+        \\#!/bin/sh
+        \\cat /apt/installed
+        \\EOF
+        \\cat > /apt/apt-get <<'EOF'
+        \\#!/bin/sh
+        \\case "$*" in
+        \\  update*Error-Mode=any*) [ ! -e /apt/offline ] || { echo "no list"; exit 100; } ;;
+        \\  update*) ;;
+        \\  upgrade*) cp /apt/archive /apt/new && mv /apt/new /apt/installed ;;
+        \\esac
+        \\EOF
+        \\chmod 755 /apt/apt-get /apt/dpkg-query
+    ;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    var before: []const u8 = "";
+    for ([_]enum { made, upgraded, nothing, offline }{ .made, .upgraded, .nothing, .offline }) |case| {
+        if (case != .made) _ = try keptRecord(arena, cfg.store, now - provisioned.Kept.oldest_s);
+        if (case == .offline) {
+            const flag = try std.fmt.allocPrint(arena, "{s}/apt/offline", .{before});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = flag, .data = "" });
+        }
+        var b = try init(arena, io, std.testing.allocator, cfg);
+        defer b.deinit();
+        var why: []const u8 = "";
+        const pulled = try b.pull(image, null, &why);
+        const rootfs = try b.provision(pulled, fake_apt, &why);
+        const installed = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/apt/installed", .{rootfs}), arena, .limited(64));
+        const checked_s = (try keptRecord(arena, cfg.store, null)).checked_s;
+        try std.testing.expectEqualStrings(if (case == .made) "openssl 1\n" else "openssl 2\n", installed);
+        try std.testing.expectEqual(case == .nothing or case == .offline, std.mem.eql(u8, before, rootfs));
+        try std.testing.expectEqual(case != .offline, checked_s >= now);
+        before = rootfs;
+    }
 }
 
 test "root runner: a provisioned image has the ids its script gave, however deep, linked or set-id" {
@@ -12998,6 +13312,33 @@ fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !voi
     try std.testing.expect(std.mem.indexOf(u8, text, "s3cr3t") == null);
     for ([_]job_steps.Outcome{ .success, .success, .failure, .failure, .failure }, res.steps[0..5]) |want, st|
         try std.testing.expectEqual(want, st.outcome);
+    if (ready) return;
+    // A day later the pre-warm asks Ubuntu's archive for updates, and weeks later a job does.
+    const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+    const opts: job_steps.Options = .{
+        .native = cfg,
+        .image = release.image(),
+        .step_user = .root,
+        .gpa = std.testing.allocator,
+        .update_image = true,
+    };
+    _ = try keptRecord(arena, cfg.store, now - provisioned.Kept.daily_s);
+    const Go = struct {
+        fn yes(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var any: u8 = 0;
+    var why: []const u8 = "";
+    const warmed = try job_steps.warmNative(arena, std.testing.io, opts, .{ .ptr = &any, .readyFn = Go.yes }, &why);
+    try std.testing.expect((try keptRecord(arena, cfg.store, null)).checked_s >= now);
+    try std.testing.expect(warmed.image_due_in_s.? > provisioned.Kept.retry_s);
+    _ = try keptRecord(arena, cfg.store, now - provisioned.Kept.oldest_s);
+    w.clearRetainingCapacity();
+    const later = try job_steps.run(arena, std.testing.io, opts, testJob(&.{testStep("git --version")}), &log);
+    std.debug.print("{s}\n", .{w.written()});
+    try std.testing.expect(later.succeeded);
+    try std.testing.expect((try keptRecord(arena, cfg.store, null)).checked_s >= now);
 }
 
 fn pwshStep(script: []const u8) job_mod.Step {
@@ -19058,8 +19399,7 @@ test "an exec that could not start takes no earlier layer with it" {
         b.net_why = "the job's network could not be made";
         try b.layers.appendSlice(arena, earlier);
         const volume: sandbox.Spec.Bind = .{ .host = cfg.store, .at = "/v", .volume = true };
-        var image: Provision = .{ .b = &b, .img = undefined, .script = "true", .env = &.{} };
-        image.img.rootfs = cfg.rootfs;
+        var image: Provision = .{ .b = &b, .lower = cfg.rootfs, .script = "true", .env = &.{} };
         const from: volumes.Seed = .{
             .seed = .{ .version = "0.17.0", .sha256 = "00" },
             .dir = cfg.store,
