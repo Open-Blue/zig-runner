@@ -97,4 +97,4 @@ Below are the parts of the runner, the words we use, and the decisions behind th
 | 39 | [The cluster coordinator gives hints, and never hands out a job](decisions/0039-coordinator-gives-hints.md) | accepted | 2026-12-28 |
 | 40 | [Job hooks run in the job's sandbox, not on the machine](decisions/0040-job-hooks-in-the-sandbox.md) | accepted | 2026-12-28 |
 | 41 | [A job's containers share one network, and Docker networks are only names](decisions/0041-one-network-per-job.md) | accepted | 2026-12-28 |
-| 42 | [An image the runner made itself gets Ubuntu's updates](decisions/0042-default-image-kept-up-to-date.md) | accepted | 2027-01-02 |
+| 42 | [The runner keeps the default image's packages up to date](decisions/0042-default-image-kept-up-to-date.md) | accepted | 2027-01-02 |

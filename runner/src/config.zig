@@ -16,6 +16,7 @@ const native_cgroup = @import("native/cgroup.zig");
 const native_memory_stall = @import("native/memory_stall.zig");
 const native_publish = @import("native/publish.zig");
 const hooks = @import("steps/hooks.zig");
+const provisioned = @import("steps/provisioned.zig");
 
 pub const Scope = union(enum) {
     repo: struct { owner: []const u8, name: []const u8 },
@@ -174,8 +175,8 @@ pub const Config = struct {
     /// Pull the default image already provisioned (`steps/provisioned.zig`, from ghcr.io) instead
     /// of running `apt-get install` in it, when this build pins one; any failure to pull provisions
     /// with apt as before (`RUNNER_PROVISIONED_IMAGE`). Off for a host that must pull from nowhere
-    /// but the Ubuntu mirrors.
-    provisioned_image: bool = true,
+    /// but the Ubuntu mirrors; `pinned` for the image of this build's release.
+    provisioned_image: provisioned.Setting = .updated,
     /// How long a native container job reuses what an image tag resolved to, without asking the
     /// registry (`RUNNER_IMAGE_TAG_TTL`, seconds; 0 asks on every job). A tag that moved is seen
     /// after this long; a registry that cannot answer falls back to the last known digest.
@@ -489,6 +490,7 @@ pub const Config = struct {
         InvalidScope,
         InvalidNumber,
         InvalidJsRuntime,
+        InvalidProvisionedImage,
         InvalidPlatform,
         MissingGiteaUrl,
         InvalidGiteaUrl,
@@ -567,6 +569,8 @@ pub const Config = struct {
                 "--accept-unsafe=NAME accepts an unsafe finding of --check. " ++
                 "There is no --help: the settings are environment variables, each described in " ++
                 "deploy/runner.env.example.",
+            error.InvalidProvisionedImage => "RUNNER_PROVISIONED_IMAGE is true, pinned (the release's image " ++
+                "as it is, without Ubuntu's updates) or false (made here with apt-get).",
             error.InvalidPlatform => "RUNNER_PLATFORM is github, gitea or forgejo.",
             error.InvalidCheck => "--check takes no value, or =pull to pull the default image " ++
                 "and run a step in it too.",
@@ -790,7 +794,7 @@ pub const Config = struct {
         };
         if (environ.get("RUNNER_PACKAGE_CACHES")) |v| c.package_caches = try boolean(v);
         if (environ.get("RUNNER_TOOL_TREES")) |v| c.tool_trees = try boolean(v);
-        if (environ.get("RUNNER_PROVISIONED_IMAGE")) |v| c.provisioned_image = try boolean(v);
+        if (environ.get("RUNNER_PROVISIONED_IMAGE")) |v| c.provisioned_image = try provisionedImage(v);
         if (environ.get("RUNNER_IMAGE_TAG_TTL")) |v| c.image_tag_ttl_secs = try secs(v);
         if (environ.get("RUNNER_IMAGE_TAG_MAX_STALE")) |v| c.image_tag_max_stale_secs = try secs(v);
         if (environ.get("RUNNER_STEP_CACHE")) |v| c.step_cache = try boolean(v);
@@ -933,7 +937,7 @@ pub const Config = struct {
         else if (eq(key, "metrics-listen")) c.metrics_listen = try metricsListen(val) //
         else if (eq(key, "package-caches")) c.package_caches = try boolean(val) //
         else if (eq(key, "tool-trees")) c.tool_trees = try boolean(val) //
-        else if (eq(key, "provisioned-image")) c.provisioned_image = try boolean(val) //
+        else if (eq(key, "provisioned-image")) c.provisioned_image = try provisionedImage(val) //
         else if (eq(key, "image-tag-ttl")) c.image_tag_ttl_secs = try secs(val) //
         else if (eq(key, "image-tag-max-stale")) c.image_tag_max_stale_secs = try secs(val) //
         else if (eq(key, "step-cache")) c.step_cache = try boolean(val) //
@@ -1149,6 +1153,11 @@ pub const Config = struct {
 
     fn jsRuntime(s: []const u8) error{InvalidJsRuntime}!JsRuntime {
         return std.meta.stringToEnum(JsRuntime, s) orelse error.InvalidJsRuntime;
+    }
+
+    fn provisionedImage(s: []const u8) error{InvalidProvisionedImage}!provisioned.Setting {
+        if (std.ascii.eqlIgnoreCase(s, "pinned")) return .pinned;
+        return if (boolean(s) catch return error.InvalidProvisionedImage) .updated else .off;
     }
 
     fn num(comptime T: type, s: []const u8) error{InvalidNumber}!T {
@@ -1716,15 +1725,17 @@ test "the tool cache's trees are checked in Set up job unless turned off" {
     try std.testing.expect(!(try Config.load(&env, &.{"runner"})).tool_trees);
 }
 
-test "the provisioned image is on by default and can be turned off" {
+test "the provisioned image is kept up to date by default, and can be held at the release's or turned off" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("GH_TOKEN", "t");
     try env.put("GH_SCOPE", "o/r");
-    try std.testing.expect((try Config.load(&env, &.{"runner"})).provisioned_image);
-    try std.testing.expect(!(try Config.load(&env, &.{ "runner", "--provisioned-image=false" })).provisioned_image);
+    try std.testing.expectEqual(.updated, (try Config.load(&env, &.{"runner"})).provisioned_image);
+    try std.testing.expectEqual(.pinned, (try Config.load(&env, &.{ "runner", "--provisioned-image=pinned" })).provisioned_image);
+    try std.testing.expectError(error.InvalidProvisionedImage, Config.load(&env, &.{ "runner", "--provisioned-image=pin" }));
+    try std.testing.expectEqual(.off, (try Config.load(&env, &.{ "runner", "--provisioned-image=false" })).provisioned_image);
     try env.put("RUNNER_PROVISIONED_IMAGE", "false");
-    try std.testing.expect(!(try Config.load(&env, &.{"runner"})).provisioned_image);
+    try std.testing.expectEqual(.off, (try Config.load(&env, &.{"runner"})).provisioned_image);
     try std.testing.expectEqual(@as(u32, 300), (try Config.load(&env, &.{"runner"})).image_tag_ttl_secs);
     try env.put("RUNNER_IMAGE_TAG_TTL", "0");
     try std.testing.expectEqual(@as(u32, 0), (try Config.load(&env, &.{"runner"})).image_tag_ttl_secs);

@@ -527,7 +527,7 @@ fn sandboxLine(
     if (pull) {
         c.rootfs = "";
         c.binds = &.{};
-        c.provisioned_image = false;
+        c.provisioned_image = .off;
         c.image_tag_ttl_s = native.image_tag_ttl_s;
     }
     var init_why: []const u8 = "";

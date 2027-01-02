@@ -18,6 +18,7 @@ const Sha256 = @import("../sha256.zig").Sha256;
 const set_up = @import("set_up.zig");
 const ubuntu = @import("ubuntu.zig");
 const pin = @import("provisioned_pin.zig");
+const ratelimit = @import("../github/ratelimit.zig");
 
 pub const Pin = pin.Pin;
 /// A variant with nothing pinned.
@@ -26,14 +27,26 @@ pub const none: Pin = .{ .fingerprint = "", .digest = "" };
 /// The variants' pins, and the repository they are in (the tests' registry, in the tests).
 pub const Pins = struct {
     of: std.EnumArray(Variant, Pin),
+    /// The day their packages are of.
+    made_s: i64,
     repository: []const u8 = repository,
 };
 
 /// What this build was released with.
-pub const pinned: Pins = .{ .of = .init(pin.pins) };
+pub const pinned: Pins = .{ .of = .init(pin.pins), .made_s = layout_day_s };
 
 /// Where the images are, one tag per variant and fingerprint: `<fingerprint>-root`.
 pub const repository = "ghcr.io/open-blue/zig-runner-base";
+
+/// What the operator chose (`RUNNER_PROVISIONED_IMAGE`).
+pub const Setting = enum {
+    /// Provision with apt.
+    off,
+    /// The published image as it is.
+    pinned,
+    /// The published image, its packages kept up to date here.
+    updated,
+};
 
 /// Named as its tag ends, and as the workflow and provisioned-pin.sh say it.
 pub const Variant = enum {
@@ -67,6 +80,17 @@ const fingerprint_len = 12;
 /// How the workflow packs the image (provisioned-image.yml), and the day `provisioned-pin.sh refresh`
 /// last asked for new packages. Both are here because a tag is never replaced.
 const layout = "zstd, 2027-01-01";
+const layout_day_s = dayS(layout["zstd, ".len..]);
+
+/// `YYYY-MM-DD` in seconds since 1970.
+fn dayS(comptime date: []const u8) i64 {
+    const bad = "not a day: " ++ date;
+    return std.time.s_per_day * ratelimit.daysFromCivil(
+        std.fmt.parseInt(u16, date[0..4], 10) catch @compileError(bad),
+        std.fmt.parseInt(u4, date[5..7], 10) catch @compileError(bad),
+        std.fmt.parseInt(u5, date[8..10], 10) catch @compileError(bad),
+    );
+}
 
 /// The script and the image it runs on, hashed: `sha256(image ++ "\n" ++ script ++ "\n" ++ layout)`,
 /// 12 hex digits. Not the installed packages' fingerprint (`set_up.package_fingerprint_script`), which
@@ -113,8 +137,8 @@ pub fn reference(arena: std.mem.Allocator, enabled: bool, pins: Pins, v: Variant
     };
 }
 
-/// An image provisioned here, as the store's record beside it says: `<tree> <checked> <tried>`, the
-/// last two in seconds since 1970 (`Backend.provision`).
+/// The default image's newest tree, as the store's record says: `<tree> <checked> <tried>`, the last
+/// two in seconds since 1970 (`Backend.provisionFrom`).
 pub const Kept = struct {
     tree: []const u8,
     /// When its packages were last known to be the archive's newest; 0 is not known.
@@ -177,6 +201,10 @@ pub fn describe(w: *std.Io.Writer, v: Variant) !void {
     try w.print("{s} {s}\n", .{ v.release().image(), fingerprint(v) });
 }
 
+test "the pins' day is the one their layout names" {
+    try std.testing.expectEqual(1798761600, comptime dayS("2027-01-01"));
+}
+
 test "the fingerprint follows the script and the image, and names each variant apart" {
     const variants = std.enums.values(Variant);
     for (variants, 0..) |v, i| {
@@ -233,7 +261,7 @@ test "a pin is used only for the script and image it was published for" {
     const arena = a.allocator();
     const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const root_fp = fingerprint(.@"24.04-root");
-    const current: Pins = .{ .of = .initDefault(none, .{
+    const current: Pins = .{ .made_s = 0, .of = .initDefault(none, .{
         .@"24.04-root" = .{ .fingerprint = &root_fp, .digest = digest },
     }) };
     // Current: pulled by tag and digest.
@@ -245,7 +273,7 @@ test "a pin is used only for the script and image it was published for" {
     try std.testing.expect(try choose(arena, current, .@"24.04-runner") == .unpinned);
     try std.testing.expect((try reference(arena, true, current, .@"24.04-runner")) == null);
     // A pin made for another script (or another Ubuntu digest) is stale, whatever its digest.
-    const stale: Pins = .{ .of = .initDefault(none, .{
+    const stale: Pins = .{ .made_s = 0, .of = .initDefault(none, .{
         .@"24.04-root" = .{ .fingerprint = "000000000000", .digest = digest },
     }) };
     try std.testing.expect(try choose(arena, stale, .@"24.04-root") == .stale);

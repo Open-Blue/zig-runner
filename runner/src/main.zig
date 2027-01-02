@@ -1318,7 +1318,6 @@ fn execJobFile(
         .zig_seeds = if (cfg.zig_seed) |*s| s[0..1] else &.{},
         .step_cache = cfg.step_cache,
         .step_user = cfg.step_user,
-        .provisioned_image = cfg.provisioned_image,
         .enforce_volatile = cfg.enforce_volatile,
         .sink_job_id = job.check_run_id,
         // A saved job is held to the same rule as one from GitHub: native steps only where the

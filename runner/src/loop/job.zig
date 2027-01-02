@@ -704,7 +704,6 @@ pub fn execute(
         .step_cache = c.cfg.step_cache,
         .hooks = c.cfg.hooks,
         .step_user = c.cfg.step_user,
-        .provisioned_image = c.cfg.provisioned_image,
         .cancel = cancel,
         .observer = observer,
         .sink_job_id = job.check_run_id,
