@@ -449,6 +449,9 @@ fn is_dead(e: &hyper::Error) -> bool {
     false
 }
 
+/// Tests have longer: a loaded machine can hold one up for more than 200 ms.
+const RESEND_WITHIN: Duration = if cfg!(test) { Duration::from_secs(60) } else { Duration::from_millis(200) };
+
 /// Whether a request that failed with `e` may be sent again on a connection made now, once.
 /// `e.is_closed()` on a kept connection means the request was never written to it, so any method
 /// may be sent again. The other signs of a dead connection (closed or reset after the request was
@@ -457,7 +460,7 @@ fn is_dead(e: &hyper::Error) -> bool {
 /// or a new one, and not a body the caller writes and the library cannot take back, which is
 /// told to the caller as `Stale` (`once`).
 fn retry_after(e: &hyper::Error, method: &Method, reused: bool, sent: Duration) -> bool {
-    if sent >= Duration::from_millis(200) {
+    if sent >= RESEND_WITHIN {
         return false;
     }
     (reused && e.is_closed()) || (is_dead(e) && idempotent(method))

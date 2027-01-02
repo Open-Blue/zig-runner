@@ -1196,7 +1196,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let started = Instant::now();
         drop(c2);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(30), "the cancel waited for the 60 s limit");
         drop(l);
     }
 

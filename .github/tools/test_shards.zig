@@ -938,14 +938,10 @@ fn memoryLimit(arena: std.mem.Allocator, io: Io, root: Io.Dir) ?Memory {
     if (readProcFile(arena, io, root, "proc/self/cgroup")) |text| {
         if (cgroupPath(text)) |path| {
             var at = path;
-            // The anonymous memory of the cgroup on this process's path one level down: what a
-            // level holds beyond it is its other children's (other jobs beside this one, as on a
-            // runner whose jobs share one total), and not this process's to have.
-            var below_anon: ?u64 = null;
+            // What is held here already is not the shards' to have: other jobs' under a shared total,
+            // or what this job runs beside the tests. This process itself holds next to nothing.
             while (true) {
-                const here_anon = anonBytes(arena, io, root, at);
-                const others: u64 = if (here_anon != null and below_anon != null) here_anon.? -| below_anon.? else 0;
-                below_anon = here_anon;
+                const others = anonBytes(arena, io, root, at) orelse 0;
                 const file = std.fmt.allocPrint(arena, "sys/fs/cgroup{s}/memory.max", .{at}) catch break;
                 if (readProcFile(arena, io, root, file)) |max| {
                     const bytes = std.fmt.parseUnsigned(u64, std.mem.trim(u8, max, " \n"), 10) catch null;
@@ -954,7 +950,7 @@ fn memoryLimit(arena: std.mem.Allocator, io: Io, root: Io.Dir) ?Memory {
                         if (best == null or room < best.?.mb) {
                             best = .{
                                 .mb = room,
-                                .source = if (others >= bytes_per_mb) "memory.max, less what other jobs hold," else "memory.max",
+                                .source = if (others >= bytes_per_mb) "memory.max, less what is already held," else "memory.max",
                                 .others_mb = others / bytes_per_mb,
                             };
                         }
@@ -1789,7 +1785,7 @@ test "a command line that is a test run, and one that is not" {
     try std.testing.expect(!looksLikeTests("/usr/bin/firefox\x00--new-tab\x00"));
 }
 
-test "memoryLimit takes off what other jobs under a shared memory.max hold, not this job's own" {
+test "memoryLimit takes off what is already held under memory.max, by other jobs and by this one" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -1810,15 +1806,14 @@ test "memoryLimit takes off what other jobs under a shared memory.max hold, not 
         .{ "proc/meminfo", "MemTotal:       10000000 kB\nMemAvailable:    8000000 kB\n" },
     });
     const m = memoryLimit(arena, io, tmp.dir).?;
-    // 5836 MB less the other job's 2500 MB; this job's own 500 MB and everyone's page cache are not taken off.
-    try std.testing.expectEqual(@as(u64, 5836 - 2500), m.mb);
-    try std.testing.expectEqual(@as(u64, 2500), m.others_mb);
-    try std.testing.expectEqualStrings("memory.max, less what other jobs hold,", m.source);
-    // Under ThreadSanitizer: 3 shards, not the 7 that the whole 5.7 GB would hold.
-    try std.testing.expectEqual(@as(usize, 3), fitShards(14, m, shard_mb_tsan));
-    // Alone under the total, the job gets all of it, as before.
+    // 5836 MB less the other job's 2500 MB and this one's own 500 MB; everyone's page cache is not taken off.
+    try std.testing.expectEqual(@as(u64, 5836 - 3000), m.mb);
+    try std.testing.expectEqual(@as(u64, 3000), m.others_mb);
+    try std.testing.expectEqualStrings("memory.max, less what is already held,", m.source);
+    // Under ThreadSanitizer: 2 shards, not the 7 that the whole 5.7 GB would hold.
+    try std.testing.expectEqual(@as(usize, 2), fitShards(14, m, shard_mb_tsan));
+    // Alone under the total, only what this job already runs beside the tests is taken off.
     try writeFixture(tmp.dir, &.{.{ "sys/fs/cgroup/system.slice/zr.service/jobs/memory.stat", "anon 524288000\nfile 4000000000\n" }});
     const alone = memoryLimit(arena, io, tmp.dir).?;
-    try std.testing.expectEqual(@as(u64, 5836), alone.mb);
-    try std.testing.expectEqualStrings("memory.max", alone.source);
+    try std.testing.expectEqual(@as(u64, 5836 - 500), alone.mb);
 }

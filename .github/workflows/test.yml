@@ -69,11 +69,19 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: .github/scripts/build/rust-image-free-check.sh "$BASE"
 
-      - name: Rust tests, under ThreadSanitizer
-        run: .github/scripts/test/cargo-test.sh tsan
+      - name: Install nightly Rust
+        run: .github/scripts/setup/install-rust-nightly.sh
 
-      - name: Test, under ThreadSanitizer
-        run: ZIG_TEST_MIN_PASSED=1550 .github/scripts/test/zig-test.sh
+      - name: Test, and the Rust tests beside them, under ThreadSanitizer
+        run: |
+          set -o pipefail
+          ZIG_TEST_MIN_PASSED=1550 .github/scripts/test/zig-test.sh &
+          zig=$!
+          status=0
+          .github/scripts/test/cargo-test.sh tsan 2>&1 | sed -u 's/^/rust: /' || status=$?
+          wait "$zig" || status=$?
+          [ "$status" = 0 ] || echo "::error title=Tests::a test failed under ThreadSanitizer; the Rust lines start with rust:"
+          exit "$status"
 
       - name: Test leftovers
         run: .github/scripts/test/tmp-leaks.sh
