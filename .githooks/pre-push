@@ -16,7 +16,8 @@ fi
 
 zero=0000000000000000000000000000000000000000
 checked=false
-while read -r _local_ref local_sha remote_ref remote_sha; do
+pushed=""
+while read -r local_ref local_sha remote_ref remote_sha; do
 	[[ $local_sha == "$zero" ]] && continue # a deletion
 	case $remote_ref in
 	refs/heads/*) branch=${remote_ref#refs/heads/} ;;
@@ -27,6 +28,8 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	main) fail "pushing to main: main takes changes through pull requests" ;;
 	*) fail "'$branch' needs one of the prefixes feature/, feat/, bugfix/, hotfix/, security/, ci/, release/, docs/, perf/ or refactor/ (CONTRIBUTING.md)" ;;
 	esac
+
+	pushed+="$local_ref $local_sha $branch"$'\n'
 
 	base=$remote_sha
 	[[ $base == "$zero" ]] && base=$(git merge-base "$local_sha" origin/main 2>/dev/null || echo "")
@@ -74,3 +77,8 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 	rm -f "$ZR_CHANGED"
 	trap - EXIT
 done
+
+while read -r local_ref local_sha branch; do # over https, git looks the branch up again after this hook
+	[[ -z $local_ref || $(git rev-parse --verify --quiet "$local_ref") == "$local_sha" ]] ||
+		fail "$branch: $local_ref moved while ${local_sha:0:8} was checked, so the new commit has had no checks; nothing was pushed"
+done <<<"$pushed"
