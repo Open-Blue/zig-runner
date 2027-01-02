@@ -698,9 +698,9 @@ fn runnerNameBuf(buf: []u8, c: Runner) ![]const u8 {
 /// Makes in the native store, with no job, what every job makes before its first step when the
 /// store is empty (`job_steps.warmNative`): the image's pull and provisioning and the Zig seeds
 /// (`Config.zig_seeds`), which otherwise take the first jobs' "Set up job" (32 s of pull and
-/// provisioning, and 130 to 165 s for the seed, on the laptop). Once, when the pool starts:
-/// nothing wipes the store while the runner is up, and an eviction is made good by the job that
-/// needs what it took. A failed warm is said and nothing else: the first job makes what it needs.
+/// provisioning, and 130 to 165 s for the seed, on the laptop). Once, when the pool starts, and then
+/// the image alone each day, for its updates (`provisioned.Kept`): nothing wipes the store while the
+/// runner is up, and an eviction is made good by the job that needs what it took. A failed warm is said and nothing else: the first job makes what it needs.
 ///
 /// It runs in a job directory and cgroup of its own, through the memory gate as a job of its own,
 /// in the pool's extra slot, and a job that comes while it runs waits on the store's locks for the
@@ -739,13 +739,18 @@ const Warmer = struct {
     /// job first: not in the moment between two jobs, which it would only have to give way to again.
     again: ?Which = null,
     again_ms: i64 = 30 * std.time.ms_per_s,
+    /// When the image is looked at again for updates (`provisioned.Kept`), once the pool is quiet.
+    look_again_s: ?i64 = null,
     /// Since when the pool has had no job, as `quiet` sees it.
     quiet_since_ms: ?i64 = null,
     /// `stop` was called: `cancel` stays requested, also past a warm that gave way.
     stopped: std.atomic.Value(bool) = .init(false),
 
-    /// Every seed the runner knows, or only those jobs found missing.
-    const Which = enum { all, wanted };
+    /// The image, with every seed the runner knows, only those jobs found missing, or none.
+    const Which = enum { all, wanted, image };
+
+    /// How long after a warm that failed the image is looked at again.
+    const failed_again_s = std.time.s_per_hour;
 
     const Calls = struct {
         warm_native: *const @TypeOf(job_steps.warmNative) = job_steps.warmNative,
@@ -879,15 +884,25 @@ const Warmer = struct {
         }
     }
 
-    /// One look for something to make: the warm that gave way, once the pool is quiet, or else what
-    /// jobs want.
+    /// One look for something to make: the warm that gave way or the image's update, once the pool is
+    /// quiet, or else what jobs want.
     fn look(w: *Warmer) void {
-        const which = w.again orelse return w.wanted();
-        if (w.quiet() and !w.stopping()) w.onceNative(which);
+        const due = if (w.look_again_s) |at| w.nowS() >= at else false;
+        const which = w.again orelse if (due) .image else return w.wanted();
+        if (w.quiet()) {
+            if (!w.stopping()) w.onceNative(which);
+        } else if (which == .image) w.wanted();
+    }
+
+    /// Counts the time a machine sleeps.
+    fn nowS(w: *const Warmer) i64 {
+        return std.Io.Clock.boot.now(w.c.io).toSeconds();
     }
 
     /// Whether the pool has had no job for `again_ms`.
     fn quiet(w: *Warmer) bool {
+        // With no gate nothing says when a job runs.
+        if (w.memory == null) return true;
         if (!w.gate.noJobs()) {
             w.quiet_since_ms = null;
             return false;
@@ -934,12 +949,15 @@ const Warmer = struct {
     /// runner knows (`all`), or only those jobs found missing (`wanted`).
     fn onceNative(w: *Warmer, which: Which) void {
         w.again = null;
+        w.quiet_since_ms = null;
+        w.look_again_s = w.nowS() + failed_again_s;
         _ = w.arena.reset(.retain_capacity);
         const arena = w.arena.allocator();
         const cfg = w.c.cfg;
         const zig_seeds = switch (which) {
             .all => cfg.zig_seeds,
             .wanted => w.seed_builds.take(arena),
+            .image => &.{},
         };
         w.admitted = false;
         var msg: []const u8 = "";
@@ -959,14 +977,15 @@ const Warmer = struct {
             .zig_seeds = zig_seeds,
             .step_user = cfg.step_user,
             .provisioned_image = cfg.provisioned_image,
+            .update_image = which == .image,
             .cancel = &w.cancel,
             .native = w.native,
         }, .{ .ptr = w, .readyFn = ready }, &msg);
         if (giving_way) |*f| f.cancel(w.c.io);
         const ms = std.Io.Clock.awake.now(w.c.io).toMilliseconds() - w.admitted_ms;
         // A warm that found it all made takes no memory worth learning (`cached_ms`), and one cut
-        // short had not taken all it does.
-        if (w.admitted and w.memory != null and (ms < cached_ms or gave_way != null)) w.gate.replayed();
+        // short had not taken all it does, nor has an update all that a cold warm does.
+        if (w.admitted and w.memory != null and (ms < cached_ms or gave_way != null or which == .image)) w.gate.replayed();
         if (w.admitted) if (w.memory != null) if (w.gate.ended()) |learned| sayUnallocated(
             w.c,
             "the native pre-warm took {f} of memory at most; reserving {f} for it",
@@ -974,7 +993,6 @@ const Warmer = struct {
         );
         if (gave_way) |need| {
             w.again = which;
-            w.quiet_since_ms = null;
             if (which == .wanted) for (zig_seeds) |zs| w.seed_builds.want(zs);
             w.resetCancel();
             if (w.stopping()) return;
@@ -998,6 +1016,7 @@ const Warmer = struct {
         };
         // A stop killed the build under way: what it made is not what it says.
         if (w.cancel.requested.load(.acquire) or stopRequested()) return;
+        w.look_again_s = w.nowS() + std.math.lossyCast(i64, warmed.image_due_in_s orelse std.time.s_per_day);
         sayUnallocated(w.c, "pre-warm: native store ready in {d}.{d} s (image {s} in {d} ms, " ++
             "provisioned in {d} ms, Zig seeds: {d} built, {d} found in {d} ms)", .{
             @divTrunc(ms, 1000),
@@ -3151,6 +3170,7 @@ const FakeNative = struct {
     /// How long the warm takes, and what it raises its slot's working set by, if measured.
     var took_ms: i64 = 0;
     var rose_mb: ?u64 = null;
+    var image_due_in_s: ?u64 = null;
 
     /// It runs until `released` or a cancel, as a warm that takes minutes does.
     var block = false;
@@ -3186,7 +3206,7 @@ const FakeNative = struct {
             msg.* = "the store is not safe";
             return e;
         }
-        return .{ .image_ms = 1200, .provision_ms = 300, .seed_ms = 4000, .pulled = true, .seeds_built = 1 };
+        return .{ .image_ms = 1200, .provision_ms = 300, .seed_ms = 4000, .pulled = true, .seeds_built = 1, .image_due_in_s = image_due_in_s };
     }
 };
 
@@ -3443,6 +3463,88 @@ test "the pre-warm gives way to a job that needs its memory, and goes on once th
     w.stopped.store(true, .release);
     w.resetCancel();
     try std.testing.expect(w.stopping());
+}
+
+test "the image is looked at again when its update is due, without seeds, beside no job, and an hour after a failure" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var cfg: Config = .{
+        .gh_token = "",
+        .scope = undefined,
+        .trusted_refs = "refs/heads/main",
+        .native_store = "/nonexistent/native",
+        .zig_seeds = &.{.{ .version = "0.17.0", .sha256 = "00" }},
+    };
+    const c = testRunner(arena, &log, &out, &cfg);
+    var slots: [2]admission.Admission.Slot = undefined;
+    var memory: admission.Admission = .init(std.testing.io, .{ .margin_percent = 0 }, &slots);
+    memory.paths = .{ .meminfo = "/nonexistent", .pressure = "/nonexistent" };
+    const w = (try Warmer.init(c, &memory, 1)).?;
+    defer w.arena.deinit();
+    defer w.seed_builds.deinit();
+    w.again_ms = 0;
+    w.calls.warm_native = FakeNative.warm;
+    FakeNative.calls.store(0, .release);
+    FakeNative.memory = &memory;
+    FakeNative.failure = null;
+    FakeNative.stopped_during = false;
+    FakeNative.image_due_in_s = 500;
+    defer FakeNative.image_due_in_s = null;
+    const learned = memory.estimate(admission.jobKey("", "", Warmer.job_name));
+
+    w.run();
+    try std.testing.expectEqual(@as(usize, 1), FakeNative.opts.zig_seeds.len);
+    try std.testing.expect(w.look_again_s.? - w.nowS() > 400);
+    w.look();
+    try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
+
+    // Due, but a job runs: after it.
+    w.look_again_s = w.nowS();
+    var job: admission.Gate = .{ .pool = &memory, .slot = 0 };
+    job.leave(true);
+    job.assigned(1);
+    try std.testing.expect(job.start() == .started);
+    w.look();
+    try std.testing.expectEqual(@as(u32, 1), FakeNative.calls.load(.acquire));
+    // A seed that job wants does not wait for the image, due or cut short; nor is the image updated then.
+    for ([_]?Warmer.Which{ null, .image }, 2..) |again, calls| {
+        w.again = again;
+        w.seed_builds.want(.{ .version = "0.18.0-dev.1", .sha256 = "11" });
+        w.look();
+        try std.testing.expectEqual(calls, FakeNative.calls.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), FakeNative.opts.zig_seeds.len);
+        try std.testing.expect(!FakeNative.opts.update_image);
+        w.look_again_s = w.nowS();
+    }
+    _ = job.ended();
+    // It takes less than a cold warm does, which is what the gate is to remember.
+    FakeNative.took_ms = 20 * std.time.ms_per_s;
+    FakeNative.rose_mb = 90;
+    defer {
+        FakeNative.took_ms = 0;
+        FakeNative.rose_mb = null;
+    }
+    w.look();
+    try std.testing.expectEqual(@as(u32, 4), FakeNative.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), FakeNative.opts.zig_seeds.len);
+    try std.testing.expect(FakeNative.opts.update_image);
+    try std.testing.expectEqual(learned, memory.estimate(admission.jobKey("", "", Warmer.job_name)));
+    w.look();
+    try std.testing.expectEqual(@as(u32, 4), FakeNative.calls.load(.acquire));
+
+    // One that fails does not run again at once, nor is it the last.
+    FakeNative.failure = error.StoreUnsafe;
+    defer FakeNative.failure = null;
+    w.look_again_s = w.nowS();
+    w.look();
+    w.look();
+    try std.testing.expectEqual(@as(u32, 5), FakeNative.calls.load(.acquire));
+    try std.testing.expect(w.look_again_s.? > w.nowS());
+    try std.testing.expect(w.look_again_s.? <= w.nowS() + Warmer.failed_again_s);
 }
 
 fn releaseAfter(io: std.Io, ms: i64) void {

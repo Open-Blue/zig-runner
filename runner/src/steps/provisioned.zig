@@ -113,6 +113,50 @@ pub fn reference(arena: std.mem.Allocator, enabled: bool, pins: Pins, v: Variant
     };
 }
 
+/// An image provisioned here, as the store's record beside it says: `<tree> <checked> <tried>`, the
+/// last two in seconds since 1970 (`Backend.provision`).
+pub const Kept = struct {
+    tree: []const u8,
+    /// When its packages were last known to be the archive's newest; 0 is not known.
+    checked_s: i64 = 0,
+    /// When an update last failed.
+    tried_s: i64 = 0,
+
+    /// The background looks for updates this often, when the pool has no job.
+    pub const daily_s: i64 = std.time.s_per_day;
+    /// A job updates an image not checked for this long itself, before its first step.
+    pub const oldest_s: i64 = 14 * std.time.s_per_day;
+    /// An update that failed is not tried again sooner: each try may wait for a mirror that is down.
+    pub const retry_s: i64 = std.time.s_per_hour;
+
+    pub fn parse(text: []const u8) ?Kept {
+        var words = std.mem.tokenizeAny(u8, text, " \n");
+        const tree = words.next() orelse return null;
+        if (tree.len != 64) return null;
+        for (tree) |c| if (!std.ascii.isHex(c)) return null;
+        return .{
+            .tree = tree,
+            .checked_s = std.fmt.parseInt(i64, words.next() orelse return null, 10) catch return null,
+            .tried_s = std.fmt.parseInt(i64, words.next() orelse return null, 10) catch return null,
+        };
+    }
+
+    /// The seconds until an update is due, 0 when it is. A time ahead of the clock says nothing.
+    pub fn dueIn(k: Kept, now_s: i64, max_age_s: i64) u64 {
+        const checked = if (k.checked_s > now_s) 0 else k.checked_s;
+        const tried = if (k.tried_s > now_s) 0 else k.tried_s;
+        return std.math.lossyCast(u64, @max(checked +| max_age_s, tried +| retry_s) -| now_s);
+    }
+
+    /// For "Set up job".
+    pub fn age(k: Kept, arena: std.mem.Allocator, now_s: i64) ![]const u8 {
+        if (k.checked_s <= 0 or k.checked_s > now_s) return "on an unknown day";
+        const hours = @divTrunc(now_s - k.checked_s, std.time.s_per_hour);
+        if (hours < 48) return std.fmt.allocPrint(arena, "{d} h ago", .{hours});
+        return std.fmt.allocPrint(arena, "{d} days ago", .{@divTrunc(hours, 24)});
+    }
+};
+
 /// "Set up job" when the image was used.
 pub fn usedNote(arena: std.mem.Allocator, ref: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "Provisioned image: {s} (no apt-get install)", .{ref});
@@ -152,6 +196,35 @@ test "the fingerprint follows the script and the image, and names each variant a
     h.final(&d);
     const want = std.fmt.bytesToHex(d, .lower);
     try std.testing.expectEqualStrings(want[0..fingerprint_len], &root);
+}
+
+test "an image made here is due for an update by its age, later after a failed one, and at once when its record says nothing" {
+    const day = Kept.daily_s;
+    const now: i64 = 1000 * day;
+    const tree: [64]u8 = @splat('a');
+    for ([_]struct { checked: i64, tried: i64 = 0, max: i64 = day, want: u64 }{
+        .{ .checked = now, .want = day },
+        .{ .checked = now - day + 5, .want = 5 },
+        .{ .checked = now - day, .want = 0 },
+        .{ .checked = now - 13 * day, .max = Kept.oldest_s, .want = day },
+        .{ .checked = now - 14 * day, .max = Kept.oldest_s, .want = 0 },
+        .{ .checked = 0, .want = 0 },
+        // A failed try a minute ago, and one long ago.
+        .{ .checked = 0, .tried = now - 60, .want = Kept.retry_s - 60 },
+        .{ .checked = 0, .tried = now - day, .want = 0 },
+        // The clock was ahead when it was written.
+        .{ .checked = now + day, .tried = now + day, .want = 0 },
+    }) |c| {
+        const k: Kept = .{ .tree = &tree, .checked_s = c.checked, .tried_s = c.tried };
+        try std.testing.expectEqual(c.want, k.dueIn(now, c.max));
+    }
+    const read = Kept.parse(tree ++ " 12 34\n").?;
+    try std.testing.expectEqualStrings(&tree, read.tree);
+    try std.testing.expectEqual(@as(i64, 12), read.checked_s);
+    try std.testing.expectEqual(@as(i64, 34), read.tried_s);
+    // Cut short by a crash, or not a tree's name.
+    for ([_][]const u8{ "", tree ++ "", tree ++ " 12", tree[0..63] ++ " 1 2", "../" ++ tree[3..] ++ " 1 2" }) |bad|
+        try std.testing.expect(Kept.parse(bad) == null);
 }
 
 test "a pin is used only for the script and image it was published for" {
