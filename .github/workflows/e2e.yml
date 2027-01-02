@@ -66,19 +66,24 @@ jobs:
           fi
 
       - name: Install Zig
-        if: steps.go.outputs.run == 'true'
         run: .github/scripts/setup/install-zig.sh
 
       - name: Rust build cache
-        if: steps.go.outputs.run == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         uses: ./.github/actions/rust-cache # zizmor: ignore[self-repository] actionlint rejects the `$/` form
         with:
           name: e2e
           tools: stable
 
       - name: Build the runner
-        if: steps.go.outputs.run == 'true'
         run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forge-live-runner
+          path: ${{ runner.temp }}/zig-runner
+          if-no-files-found: error
+          retention-days: 1
 
       - name: The native rootfs's cache key
         if: steps.go.outputs.run == 'true'
@@ -203,36 +208,10 @@ jobs:
           path: ${{ runner.temp }}/e2e-rootfs-cache
           key: ${{ steps.rootfs_key.outputs.key }}
 
-  forge-live-build:
-    name: Live runner build
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'merge_group' }}
-    runs-on: ${{ contains(vars.PREPROD_POOL, 'x86_64') && fromJSON('["self-hosted","pre-prod","x86_64"]') || 'ubuntu-26.04' }}
-    timeout-minutes: 30
-    permissions:
-      contents: read # to check out the code
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Zig
-        run: .github/scripts/setup/install-zig.sh
-
-      - name: Build the runner
-        run: .github/scripts/e2e/e2e.sh build "$RUNNER_TEMP/zig-runner"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: forge-live-runner
-          path: ${{ runner.temp }}/zig-runner
-          if-no-files-found: error
-          retention-days: 1
-
   forge-live:
     name: Live ${{ matrix.forge }}
-    needs: forge-live-build
-    if: ${{ !cancelled() && needs.forge-live-build.result == 'success' }}
+    needs: e2e
+    if: ${{ !cancelled() && needs.e2e.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -277,7 +256,7 @@ jobs:
 
   forge-live-gate:
     name: Live Gitea and Forgejo
-    needs: [changes, forge-live-build, forge-live]
+    needs: [changes, e2e, forge-live]
     if: >-
       ${{ always() && github.event_name == 'merge_group'
       && needs.changes.outputs.code != 'false' && needs.forge-live.result != 'success' }}
@@ -287,8 +266,8 @@ jobs:
     steps:
       - name: A live check did not pass
         env:
-          BUILD: ${{ needs.forge-live-build.result }}
+          E2E: ${{ needs.e2e.result }}
           LIVE: ${{ needs.forge-live.result }}
         run: |
-          echo "::error title=live checks::Live runner build: $BUILD; Live gitea and forgejo: $LIVE (this run's jobs of those names say why)"
+          echo "::error title=live checks::End to end, which builds their runner: $E2E; Live gitea and forgejo: $LIVE (this run's jobs of those names say why)"
           exit 1
