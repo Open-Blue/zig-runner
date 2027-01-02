@@ -1480,7 +1480,7 @@ fn cacheImportsOf(a: Allocator, json: []const u8, skipped: *std.ArrayList(Skippe
 ///
 /// `type=gha` is carried out by the runner's layer store, not GitHub's cache service: the store
 /// already keeps each step's layer under its key, a digest of the step and all it reads, in the
-/// job's repository and trust scope, and every later build of that scope reuses it (on this
+/// job's repository and trust scope, and every later build that shares its caches reuses it (on this
 /// machine). That is what a gha cache is for, and the store's trust rules are the runner's
 /// everywhere else: a fork's pull request (`untrusted`) never reads or writes what the
 /// repository's own builds use. So nothing is fetched or sent, and the attributes that say where
@@ -1677,14 +1677,14 @@ fn solve(c: *Call) !void {
         // Kept, but under keys salted with this build's own: no later build takes them.
         said.begin("[zig-runner] WARNING: cache export type=gha with --no-cache");
         said.log("this build's layers are not kept for later builds: a --no-cache build keeps " ++
-            "its layers to itself, so later builds in this job's repository and trust scope go " ++
+            "its layers to itself, so later builds that share this job's caches go " ++
             "on using the layers kept before it; nothing is sent to GitHub's cache service\n");
         said.end(null);
     } else if (b.cache.exports) {
         // Kept already: the build published each step's layer to the store as it made it.
         said.begin("exporting cache to the runner's layer store (type=gha)");
-        said.log("each step's layer is kept under its key, for later builds in this job's " ++
-            "repository and trust scope (every stage's, whatever the mode); nothing is sent to " ++
+        said.log("each step's layer is kept under its key, for later builds that share this job's " ++
+            "caches (every stage's, whatever the mode); nothing is sent to " ++
             "GitHub's cache service\n");
         said.end(null);
     }
@@ -2340,7 +2340,7 @@ fn gatewaySolve(c: *Call) !void {
     if (cache.imports and !fe.no_cache) {
         // Nothing to fetch: the build takes each step's layer from the store by its key.
         said.begin("importing cache from the runner's layer store (type=gha)");
-        said.log("the layers kept by earlier builds in this job's repository and trust scope " ++
+        said.log("the layers kept by earlier builds that share this job's caches " ++
             "are used; nothing is fetched from GitHub's cache service\n");
         said.end(null);
     }

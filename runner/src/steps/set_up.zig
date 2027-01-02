@@ -838,8 +838,8 @@ fn runNonce(arena: Allocator, io: std.Io, ev: *const Evaluator) ![]const u8 {
 }
 
 /// Package managers' cache directories (for root, the default images' user), each mounted from its
-/// own cache volume. Their contents are caches the tools validate themselves, so sharing them
-/// between jobs is safe; they are keyed by repository (see `packageCacheScope`).
+/// own cache volume. Many tools do not check again what is in theirs, so only jobs that may
+/// trust each other share one (see `packageCacheScope`, `sharedPrefix`).
 ///
 /// A `container:` image may put them elsewhere (the golang image's GOPATH is /go), so in a
 /// container job a tool with a variable naming its cache directory gets the variable pointing at
@@ -947,8 +947,8 @@ fn cachesUsed(job: job_mod.Job) [package_cache_dirs.len]bool {
 /// Zig too: Zig's build system runs cargo for a project with Rust in it (zig-runner's own `zr-net`),
 /// and the script that does so names neither. Not in `untrusted`: cargo does not check the sources
 /// it finds unpacked in the registry again, and `build-zr-net.sh` builds from them offline, so one
-/// untrusted job could plant crate source that another's build compiles. An untrusted Zig job keeps
-/// a `CARGO_HOME` of its own in the job's temp directory and downloads and checks every crate.
+/// run of a pull request could plant crate source that its later builds compile. An untrusted Zig
+/// job keeps a `CARGO_HOME` of its own in the job's temp directory and downloads and checks every crate.
 pub fn cachesUsedIn(job: job_mod.Job, repo_scope: bool) [package_cache_dirs.len]bool {
     var used = cachesUsed(job);
     if (repo_scope and usesZig(job)) for (package_cache_dirs, &used) |d, *u| {
@@ -1001,14 +1001,27 @@ pub fn packageCacheScope(
     return if (std.ascii.eqlIgnoreCase(head, repository)) "repo" else "untrusted";
 }
 
-/// What starts the names of the volumes that keep what a job in `scope` compiled, which later jobs
-/// run unchecked, or null for a job that leaves them nothing. The jobs of the `repo` scope share
-/// theirs; a pull request's are its own. The merge queue's are nobody's: it must not merge on what a
-/// pull request built. Nor are those of any other event on a pull request: `pull_request_target`
-/// runs the base branch's workflow. The forge writes the event and the ref.
+/// What starts the names of the volumes that keep what a job in `scope` compiled, or null for a job
+/// that leaves them nothing. The merge queue's are nobody's: it must not merge on what a pull request
+/// built.
 pub fn builtPrefix(arena: Allocator, scope: []const u8, github: job_mod.Github) !?[]const u8 {
     if (std.mem.eql(u8, scope, "repo")) return "";
-    if (!std.mem.eql(u8, github.event_name, "pull_request")) return null;
+    const number = pullRequest(github) orelse return null;
+    return try std.fmt.allocPrint(arena, "pr-{s}-", .{number});
+}
+
+/// What starts the names of every other volume a job in `scope` shares: nothing for the `repo`
+/// scope's, and else its pull request, or its event (the merge queue's jobs share with each other).
+/// Most tools run what they find in their cache without checking it again.
+pub fn sharedPrefix(arena: Allocator, scope: []const u8, github: job_mod.Github) ![]const u8 {
+    if (try builtPrefix(arena, scope, github)) |p| return p;
+    return std.fmt.allocPrint(arena, "on-{s}-", .{github.event_name});
+}
+
+/// The number of the pull request whose code the job's ref is, whatever the event (a review's too),
+/// but for `pull_request_target`, which runs the base branch's workflow. The forge writes both.
+fn pullRequest(github: job_mod.Github) ?[]const u8 {
+    if (std.mem.eql(u8, github.event_name, "pull_request_target")) return null;
     const ref = github.ref;
     const start = "refs/pull/";
     if (!std.mem.startsWith(u8, ref, start)) return null;
@@ -1016,7 +1029,7 @@ pub fn builtPrefix(arena: Allocator, scope: []const u8, github: job_mod.Github) 
     const number = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse return null];
     if (number.len == 0) return null;
     for (number) |c| if (!std.ascii.isDigit(c)) return null;
-    return try std.fmt.allocPrint(arena, "pr-{s}-", .{number});
+    return number;
 }
 
 test "what a job built is kept for the repository's jobs, or for its pull request's" {
@@ -1038,8 +1051,22 @@ test "what a job built is kept for the repository's jobs, or for its pull reques
         const got = try builtPrefix(a.allocator(), case[0], .{ .event_name = "pull_request", .ref = case[1] });
         if (case[2]) |want| try std.testing.expectEqualStrings(want, got orelse "(null)") else try std.testing.expectEqual(null, got);
     }
-    for ([_][]const u8{ "pull_request_target", "merge_group", "issue_comment", "" }) |event|
-        try std.testing.expectEqual(null, try builtPrefix(a.allocator(), "untrusted", .{ .event_name = event, .ref = "refs/pull/7/merge" }));
+    for ([_][2][]const u8{
+        .{ "pull_request_target", "refs/pull/7/merge" },
+        .{ "merge_group", "refs/heads/gh-readonly-queue/main/pr-7-abc" },
+        .{ "issue_comment", "refs/heads/main" },
+    }) |case| {
+        const event = case[0];
+        const github: job_mod.Github = .{ .event_name = event, .ref = case[1] };
+        try std.testing.expectEqual(null, try builtPrefix(a.allocator(), "untrusted", github));
+        try std.testing.expectEqualStrings("", try sharedPrefix(a.allocator(), "repo", github));
+        const want = try std.fmt.allocPrint(a.allocator(), "on-{s}-", .{event});
+        try std.testing.expectEqualStrings(want, try sharedPrefix(a.allocator(), "untrusted", github));
+    }
+    for ([_][]const u8{ "pull_request", "pull_request_review", "pull_request_review_comment" }) |event| {
+        const pr: job_mod.Github = .{ .event_name = event, .ref = "refs/pull/7/merge" };
+        try std.testing.expectEqualStrings("pr-7-", try sharedPrefix(a.allocator(), "untrusted", pr));
+    }
 }
 
 test "a job shares the repository's volumes only when the code it runs is the repository's own" {

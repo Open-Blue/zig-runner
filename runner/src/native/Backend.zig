@@ -264,6 +264,8 @@ first_miss: ?[]const u8 = null,
 /// (`set_up.packageCacheScope`).
 vouched: bool = false,
 scope: []const u8 = "untrusted",
+/// `set_up.sharedPrefix` of the job.
+share: []const u8 = "",
 repository: []const u8 = "",
 /// The workflow run the job is of: only its own jobs, run again too, replay its steps (`keyOfRun`).
 run_id: []const u8 = "",
@@ -2290,6 +2292,7 @@ pub fn base(
     b.repository = ev.job.github.repository;
     b.run_id = ev.job.github.run_id;
     b.scope = try set_up.packageCacheScope(arena, ev, b.repository, b.vouched);
+    b.share = try set_up.sharedPrefix(arena, b.scope, ev.job.github);
     // The Docker API builds images and starts containers from what the job sends: like the host
     // paths and named volumes, not for a job whose scope is `untrusted` unless the operator says
     // so. No step has run yet, so none has reached it.
@@ -14627,7 +14630,7 @@ test "native cargo target cache: a repo job finds the target directories the las
     }
 }
 
-test "native build caches: a pull request's jobs find what its own built, another's and the merge queue's do not" {
+test "native caches: a pull request's jobs find what its own left, another's and the merge queue's do not" {
     var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer a.deinit();
     const arena = a.allocator();
@@ -14640,13 +14643,15 @@ test "native build caches: a pull request's jobs find what its own built, anothe
         .cargo_target_cache = true,
     };
     const build = testStep(fake_cargo ++ "cargo built\n" ++
-        "test -e $ZIG_LOCAL_CACHE_DIR/o && echo zig-fresh || echo zig-compiled\nmkdir -p $ZIG_LOCAL_CACHE_DIR/o");
-    for ([_]struct { ref: []const u8, trusted: bool = false, found: bool }{
+        "test -e $ZIG_LOCAL_CACHE_DIR/o && echo zig-fresh || echo zig-compiled\nmkdir -p $ZIG_LOCAL_CACHE_DIR/o\n" ++
+        "n=0; for d in $RUNNER_TOOL_CACHE /root/.npm; do test -e $d/left && n=$((n+1)); touch $d/left; done # npm\n" ++
+        "echo left-in-$n");
+    for ([_]struct { ref: []const u8, trusted: bool = false, found: bool, shared: ?bool = null }{
         .{ .ref = "refs/pull/7/merge", .found = false },
         .{ .ref = "refs/pull/7/merge", .found = true },
         .{ .ref = "refs/pull/8/merge", .found = false },
         .{ .ref = "refs/heads/gh-readonly-queue/main/pr-7-abc", .found = false },
-        .{ .ref = "refs/heads/gh-readonly-queue/main/pr-7-abc", .found = false },
+        .{ .ref = "refs/heads/gh-readonly-queue/main/pr-7-abc", .found = false, .shared = true },
         .{ .ref = "refs/heads/main", .trusted = true, .found = false },
         .{ .ref = "refs/pull/7/merge", .found = true },
     }) |run| {
@@ -14660,6 +14665,7 @@ test "native build caches: a pull request's jobs find what its own built, anothe
             &.{ "stdout] cargo: fresh built", "stdout] zig-fresh" }
         else
             &.{ "stdout] cargo: compiled", "stdout] zig-compiled" });
+        try expectLines(got.text, &.{if (run.shared orelse run.found) "stdout] left-in-2" else "stdout] left-in-0"});
     }
 }
 
@@ -15012,7 +15018,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
 
     // The job did write, into volumes of its own scope: the attack reached what it could reach.
     const hostile_volumes = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/untrusted", .{store});
-    try std.testing.expectEqualStrings(who_hostile, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/head", .{hostile_volumes})));
+    try std.testing.expectEqualStrings(who_hostile, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/pr-7-npm/head", .{hostile_volumes})));
     for ([_][]const u8{ "pr-7-" ++ volumes.zig_local_part, "pr-7-cargo-target/root-0/targets/target" }) |kept|
         try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ hostile_volumes, kept }), .{});
 
@@ -15045,7 +15051,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     try std.testing.expectEqualStrings(who_trusted, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/head", .{volumes_dir})));
     try std.testing.expectEqualStrings("secret", try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/trusted-secret", .{volumes_dir})));
     // And what the hostile job planted in its own scope is still its own.
-    try std.testing.expectEqualStrings(who_hostile, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/head", .{hostile_volumes})));
+    try std.testing.expectEqualStrings(who_hostile, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/pr-7-npm/head", .{hostile_volumes})));
     // With no cache volume in the job, their paths are not in the key and the trust scope alone
     // keeps the two apart: the same steps are replayed for their own side, never the other's.
     var plain = testJob(&.{
@@ -17354,6 +17360,33 @@ test "native docker api: a build's RUN --mount=type=cache: kept between builds b
         }
     }
     try std.testing.expect(found);
+}
+
+test "native docker api: a pull request's build finds no cache mount nor RUN's layer of another's" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    cfg.docker_api = true;
+    cfg.docker_api_untrusted = true;
+    cfg.images = try @import("docker_action.zig").testImage(arena, &tmp, "zr-test/base:1",
+        \\{"config":{"Env":["PATH=/usr/bin:/bin"]}}
+    );
+    const build =
+        \\mkdir -p /tmp/cctx && cd /tmp/cctx
+        \\printf '%s\n' 'FROM zr-test/base:1' 'RUN --mount=type=cache,target=/c echo x >> /c/n && echo "ran: $(wc -l < /c/n)"' > Dockerfile
+        \\tar -cf /tmp/cctx.tar . && curl -sS --max-time 120 --unix-socket /var/run/docker.sock -X POST \
+        \\  -H 'Content-Type: application/x-tar' --data-binary @/tmp/cctx.tar "http://localhost/v1.45/build?t=a:1"
+    ;
+    for ([_][2][]const u8{ .{ "o/r", "7" }, .{ "o/r", "8" }, .{ "o/other", "7" } }) |pr| {
+        var job = try asFork(arena, testJob(&.{testStep(build)}));
+        job.github.repository = pr[0];
+        job.github.ref = try std.fmt.allocPrint(arena, "refs/pull/{s}/merge", .{pr[1]});
+        job.github.event_name = "pull_request";
+        try expectAll((try runNativeJob(arena, cfg, job, .root)).text, &.{ "ran: 1", "Successfully tagged a:1" });
+    }
 }
 
 test "native docker api: docker buildx build --cache-from and --cache-to type=gha are the layer store's, in the job's trust scope: a fork's build never gives a layer to the repository's; other caches skipped with a warning" {

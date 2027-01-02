@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Security
+body: Each pull request the runner does not vouch for has package caches and a tool cache of its own, and the merge queue's jobs no longer read what one left.
+time: 2027-01-02T12:00:00.000000-05:00
+custom:
+    PR: "1081"

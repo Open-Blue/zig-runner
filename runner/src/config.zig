@@ -279,8 +279,8 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_STORE_MAX_MB`, `native/Store.zig`).
     native_store_max_mb: u64 = NativeStore.default_max_bytes / (1024 * 1024),
     /// Past this many MiB, the native cache volumes that went longest unused go
-    /// (`RUNNER_NATIVE_VOLUMES_MAX_MB`, 0 for no cap, `native/evict.zig`); what pull requests built
-    /// may take half of it.
+    /// (`RUNNER_NATIVE_VOLUMES_MAX_MB`, 0 for no cap, `native/evict.zig`); pull requests'
+    /// own may take half of it.
     native_volumes_max_mb: u64 = native_evict.default_volumes_max_bytes / (1024 * 1024),
     /// Past this many MiB of images, provisioned rootfs and Zig cache seeds together, those that
     /// went longest unused go (`RUNNER_NATIVE_IMAGES_MAX_MB`, 0 for no cap, `native/evict.zig`).

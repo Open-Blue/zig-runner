@@ -25,8 +25,8 @@
 //!
 //! What an honest job loses is a rebuild, and not on a loop: an entry used in the last day
 //! (`Limits.idle_s`) stays though the store is over its cap, so a store whose working set is over
-//! the cap goes over it rather than throw away what the next job needs. What pull requests
-//! built (`Entry.pull_request`) has half the cap between them, as each brings volumes of its own and
+//! the cap goes over it rather than throw away what the next job needs. Pull requests'
+//! own volumes (`Entry.pull_request`) have half the cap between them, as each brings more and
 //! a day of many would fill the disk. What stops the rest growing
 //! is the disk: with less than `Limits.min_free_pct` of it free, layers (`Store.collect`), then
 //! blobs, then entries go, the least recently used first, until that much is free, whatever the
@@ -42,6 +42,7 @@ const linux = std.os.linux;
 const Store = @import("Store.zig");
 const reaper = @import("reaper.zig");
 const disk = @import("disk.zig");
+const tool_trees = @import("tool_trees.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -84,6 +85,8 @@ pub const Limits = struct {
 /// walk cut short records what it saw: too small, and only ever too small.
 const measure_new_ms = 10_000;
 const measure_again_ms = 1000;
+/// What a pass gives to measuring pull requests' volumes, and the most to one: the rest is for evicting.
+const measure_build_ms = 500;
 /// What a pass removes of a dead tree however late it is.
 const least_removed = 64;
 /// What a walk may keep in memory of the directories' paths.
@@ -148,7 +151,7 @@ const Entry = struct {
     pending: []const []const u8 = &.{},
     /// A dead runner's private copy (`volumes.open`), which only takes room.
     private: bool = false,
-    /// What one pull request's jobs built (`set_up.builtPrefix`).
+    /// One pull request's own (`set_up.sharedPrefix`).
     pull_request: bool = false,
 };
 
@@ -189,7 +192,8 @@ fn evictPass(arena: Allocator, s: Store, io: std.Io, fp: ?*FloorPass) void {
     const vols = listVolumes(arena, io, s.root) catch return;
     const waited = treesWait(arena, io, s.root);
     var trees: []Entry = if (waited) &.{} else listTrees(arena, io, s.root, &budget) catch return;
-    for (vols) |*e| if (e.pull_request) measureBuild(arena, io, e, &budget);
+    const walks: Budget = .initAt(io, @min(lim.budget_ms, measure_build_ms), lim.budget_clock_ms);
+    for (vols) |*e| if (e.pull_request) measureBuild(arena, io, e, &walks);
     measureOne(arena, io, vols, lim.remeasure_s);
     measureOne(arena, io, trees, lim.remeasure_s);
     var blobs: Blobs = if (waited) .{} else listBlobs(arena, io, s.root) catch return;
@@ -794,7 +798,7 @@ fn walkKeys(arena: Allocator, io: std.Io, dir: []const u8, out: *std.ArrayList(E
     for (names.items) |n| {
         if (depth == max_key_depth and !std.mem.startsWith(u8, n, nested)) continue;
         const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, n });
-        // The name is the key's fourth part (`set_up.builtPrefix`).
+        // The name is the key's fourth part (`set_up.sharedPrefix`).
         const built = pull_request or (untrusted and depth == 3 and std.mem.startsWith(u8, n, "pr-"));
         // By what it is: a repository may be named `x.lock`.
         if (!isDir(full)) {
@@ -1054,16 +1058,32 @@ fn evictEntry(arena: Allocator, io: std.Io, root: []const u8, e: Entry, synced: 
         logfmt.warn("evict_sync_failed", "path={f} what=directory", .{logfmt.q(root)});
         synced.* = false;
     };
+    if (e.volume) dropLists(arena, io, root, e.dir);
     _ = linux.unlinkat(from, lock_name, 0);
     _ = linux.unlinkat(from, size_name, 0);
-    if (e.pull_request) dropPart(arena, io, std.fs.path.dirname(e.dir).?);
+    if (e.pull_request) {
+        // Up to the key's fourth part, below `volumes/<owner>/<repository>/untrusted`.
+        var part = std.fs.path.dirname(e.dir).?;
+        while (std.mem.countScalar(u8, part[root.len + 1 ..], '/') >= 4) : (part = std.fs.path.dirname(part).?)
+            dropPart(arena, io, part);
+    }
     return true;
 }
 
-/// The part of a pull request's key above its volume, removed if it is empty: no other has its name.
+/// The lists of a tool cache's trees, which go with it, and those of the volume inside it. Before its
+/// lock does: the next job to open the volume makes them again.
+fn dropLists(arena: Allocator, io: std.Io, root: []const u8, dir: []const u8) void {
+    const inner = std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, nested }) catch return;
+    for ([_][]const u8{ dir, inner }) |volume| {
+        const lists = tool_trees.listsDir(arena, root, volume) catch return;
+        std.Io.Dir.cwd().deleteTree(io, lists) catch |e|
+            logfmt.warn("tool_lists_not_removed", "path={f} err={t}", .{ logfmt.q(lists), e });
+    }
+}
+
+/// A part of a pull request's key above its volume, removed if it is empty: no other has its name.
 /// Under its lock, as a job may be making it a volume too (`nested`).
 fn dropPart(arena: Allocator, io: std.Io, part: []const u8) void {
-    if (!std.mem.startsWith(u8, std.fs.path.basename(part), "pr-")) return;
     const path = std.fmt.allocPrintSentinel(arena, "{s}.lock", .{part}, 0) catch return;
     if (isFile(path)) return;
     const lock = Store.lockBeside(arena, io, path) catch return;
@@ -1351,14 +1371,14 @@ fn measureOne(arena: Allocator, io: std.Io, entries: []Entry, remeasure: i64) vo
     _ = measure(arena, io, e, if (e.measured_s == 0) measure_new_ms else measure_again_ms);
 }
 
-/// What a pull request built, measured after every use, as it may have no other: several are new at
+/// A pull request's volume, measured after every use, as it may have no other: several are new at
 /// a job's end. Not while a job holds it, whose output is not in it yet, and a size a job began to
 /// use meanwhile is forgotten.
 fn measureBuild(arena: Allocator, io: std.Io, e: *Entry, budget: *const Budget) void {
     if (e.private or budget.late()) return;
     if (e.measured_s > e.used_s and e.pending.len == 0) return;
     if (!idle(arena, io, e.*)) return;
-    _ = measure(arena, io, e, measure_again_ms);
+    _ = measure(arena, io, e, measure_build_ms);
     if (idle(arena, io, e.*)) return;
     const size = std.fmt.allocPrintSentinel(arena, "{s}.size", .{e.dir}, 0) catch return;
     _ = linux.unlink(size);
@@ -1709,14 +1729,20 @@ test "native eviction: what pull requests built keeps to half the cap though use
     const trusted = try f.volume("npm", 30_000, 0);
     const shared = try f.scoped("untrusted", "npm", 6000, 0);
     var builds: [4][]const u8 = undefined;
-    for (&builds, 0..) |*d, n| {
-        const name = try std.fmt.allocPrint(arena, "pr-{d}-cargo-target", .{n});
-        const v = try volumes.open(arena, testing.io, f.s.root, &.{ "o", "r", "untrusted", name, "runner-0" }, .shared, null);
+    for (&builds, [_][]const []const u8{
+        &.{ "o", "r", "untrusted", "pr-0-toolcache", "pr-image", "runner" },
+        try volumes.buildCacheKey(arena, "o/r", "untrusted", "pr-1-", "/c"),
+        try volumes.buildCacheKey(arena, "o/r", "untrusted", "pr-2-", "/c"),
+        &.{ "o", "r", "untrusted", "pr-3-cargo-target", "runner-0" },
+    }, [_]i64{ 300, 240, 180, 120 }) |*d, key, age| {
+        const v = try volumes.open(arena, testing.io, f.s.root, key, .shared, null);
         defer v.release(testing.io);
         try f.fill(v.dir, 6000);
-        try f.back(try std.fmt.allocPrint(arena, "{s}.lock", .{v.dir}), 60);
+        try f.back(try std.fmt.allocPrint(arena, "{s}.lock", .{v.dir}), age);
         d.* = v.dir;
     }
+    const lists = try tool_trees.listsDir(arena, f.s.root, builds[0]);
+    try std.Io.Dir.cwd().createDirPath(testing.io, lists);
     f.s.limits = .{ .volumes_max_bytes = 24_000, .min_free_pct = 0 };
     run(f.s, testing.io);
     try testing.expect(f.there(trusted) and f.there(shared));
@@ -1726,6 +1752,8 @@ test "native eviction: what pull requests built keeps to half the cap though use
         try testing.expectEqual(f.there(d), isDir(std.fs.path.dirname(d).?));
     }
     try testing.expectEqual(@as(u32, 2), left);
+    const tools = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/untrusted/pr-0-toolcache", .{f.s.root});
+    try testing.expect(!isDir(tools) and !isDir(lists));
 }
 
 test "native eviction: what a pull request built stays while its size is not known" {
