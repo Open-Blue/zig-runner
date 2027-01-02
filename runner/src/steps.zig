@@ -477,7 +477,7 @@ pub const Watch = struct {
     const Note = struct {
         step: u32 = 0,
         len: usize = 0,
-        buf: [256]u8 = undefined,
+        buf: [400]u8 = undefined,
     };
 
     pub fn begin(w: *Watch, step: u32, deadline_ms: i64, survives_cancel: bool) void {
@@ -563,7 +563,10 @@ pub const Watch = struct {
             return;
         }
         if (w.in_step and w.interrupt == .none) if (w.control.memory) |m| {
-            const line = m.check(w.io, w.step, now, &w.stall_buf) orelse return;
+            const line = m.check(w.io, w.step, now, &w.stall_buf) orelse {
+                if (m.notice(w.io, &note.buf)) |said| note.* = .{ .step = w.step, .len = said.len, .buf = note.buf };
+                return;
+            };
             // Between two execs nothing runs to stop: the window goes on, and a stall that holds
             // is found again.
             if (!w.control.abort()) return;
@@ -2355,7 +2358,13 @@ test "a step whose job stalls at its memory limit is stopped at once, saying so;
     try tmp.dir.writeFile(io, .{ .sub_path = "memory.peak", .data = "267386880\n" });
     // The job's cgroup as its processes spend `stalled` per mille of the time waiting for memory,
     // reaching its limit all along; the watch ticks every 100 ms over a window of 1.6 s.
-    for ([_]struct { stalled: u64, stops: bool }{ .{ .stalled = 900, .stops = true }, .{ .stalled = 20, .stops = false } }) |case| {
+    for ([_]struct { stalled: u64, stops: bool, reread_pages: u64 = 0, told: usize = 0 }{
+        .{ .stalled = 900, .stops = true },
+        .{ .stalled = 20, .stops = false },
+        // Short of 4 times the limit in the window, and past it: told once a step, and not stopped.
+        .{ .stalled = 300, .stops = false, .reread_pages = 150 },
+        .{ .stalled = 300, .stops = false, .reread_pages = 180, .told = 2 },
+    }) |case| {
         var f: FakeAbort = .{};
         var stall: memory_stall.Stall = .{ .dir = dir, .window = .{ .window_ms = 1600, .pct = 50 } };
         var control = f.control();
@@ -2363,16 +2372,29 @@ test "a step whose job stalls at its memory limit is stopped at once, saying so;
         var w: Watch = .{ .io = io, .control = control, .cancel = null };
         w.begin(1, 0, false);
         f.in_flight = true;
+        var told: usize = 0;
         var now: i64 = 0;
-        while (now <= 4000) : (now += 100) {
+        while (now <= 8000) : (now += 100) {
+            if (now == 4000) w.begin(2, 0, false);
             var buf: [128]u8 = undefined;
             const ms: u64 = @abs(now);
             try tmp.dir.writeFile(io, .{ .sub_path = "memory.pressure", .data = try std.fmt.bufPrint(&buf, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" ++
                 "full avg10=0.00 avg60=0.00 avg300=0.00 total={d}\n", .{ms * case.stalled}) });
             try tmp.dir.writeFile(io, .{ .sub_path = "memory.events", .data = try std.fmt.bufPrint(&buf, "low 0\nhigh 0\nmax {d}\noom 0\noom_kill 0\n", .{ms}) });
-            w.tick(now);
+            const pages = ms * case.reread_pages * 4096 / std.heap.pageSize();
+            try tmp.dir.writeFile(io, .{ .sub_path = "memory.stat", .data = try std.fmt.bufPrint(&buf, "anon 1\nworkingset_refault_file {d}\n", .{pages}) });
+            var note: Watch.Note = .{};
+            w.check(now, &note);
+            if (note.len > 0) {
+                told += 1;
+                try std.testing.expectEqual(told, note.step);
+                try std.testing.expectEqualStrings("##[warning]This step is slowed by its job's memory limit " ++
+                    "(0.2 GB): with no room to keep the files it reads, it read 1.0 GB of them again in 1 s. It goes on. " ++
+                    "Give the job more memory (the lowest of RUNNER_NATIVE_MEMORY_MAX_MB, RUNNER_NATIVE_MEMORY_TOTAL_MB and its container's --memory), or run fewer of its processes at once.", note.buf[0..note.len]);
+            }
             if (f.aborted > 0) break;
         }
+        try std.testing.expectEqual(case.told, told);
         if (!case.stops) {
             try std.testing.expectEqual(@as(u32, 0), f.aborted);
             try std.testing.expectEqual(Watch.Interrupt.none, w.end());
@@ -2385,9 +2407,9 @@ test "a step whose job stalls at its memory limit is stopped at once, saying so;
         try std.testing.expectEqualStrings("The job stalled at its memory limit (256 MB, " ++
             "RUNNER_NATIVE_MEMORY_MAX_MB) for 1 s: its processes spent 90% of that time waiting for " ++
             "memory, with nothing killed, so the step was stopped. The job's memory peak was 255 MB. " ++
-            "Give the job more memory (RUNNER_NATIVE_MEMORY_MAX_MB), or run fewer of its processes at once.", w.stallLine());
+            "Give the job more memory (the lowest of RUNNER_NATIVE_MEMORY_MAX_MB, RUNNER_NATIVE_MEMORY_TOTAL_MB and its container's --memory), or run fewer of its processes at once.", w.stallLine());
         // The next step starts a window of its own, and its line is gone.
-        w.begin(2, 0, false);
+        w.begin(3, 0, false);
         try std.testing.expectEqualStrings("", w.stallLine());
         _ = w.end();
     }
