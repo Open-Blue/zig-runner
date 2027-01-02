@@ -22,6 +22,10 @@
 //! The window is judged by sixteen samples across it (`slots`), so the share is the window's
 //! average, not one moment's, and a short stall inside a long healthy step never adds up to it.
 //!
+//! One process inching on keeps `full` low while the rest thrash: one build ran 37 minutes
+//! that way, reading the same files again at 1.3 GB/s, where 7 are enough. Slow is no proof that it
+//! will not end, so such a step is told, once, and never stopped (`Stall.notice`).
+//!
 //! The jobs' shared total (`RUNNER_NATIVE_MEMORY_TOTAL_MB`, `memory.max` on the jobs' parent) is
 //! watched the same way, beside the job's own (#902): two gson jobs at 1.4 GB each, far under
 //! their own 3.5 GB, filled the jobs' 3.5 GB with the pre-warm's seed build beside them and made
@@ -70,6 +74,8 @@ pub const Reading = struct {
     /// Times the job's limit was reached (`limitEvents`): `memory.events` `max`, and `high` where
     /// `memory.high` is the reclaim point under `memory.max`.
     limit_events: u64,
+    /// Bytes of files read again after they were reclaimed (`workingset_refault_file`).
+    reread: u64 = 0,
 };
 
 /// `memory.events`' count of the job's limit reached, from its `max` and `high` (`events`), with
@@ -101,7 +107,11 @@ fn parseFullTotal(text: []const u8) ?u64 {
 /// The job's `memory.pressure` and `memory.events` under `dir`; null when either cannot be read
 /// (a kernel without PSI, or `psi=0`: nothing is ever stopped there).
 pub fn read(io: std.Io, dir: []const u8) ?Reading {
-    return readEvents(io, dir, "memory.events");
+    var r = readEvents(io, dir, "memory.events") orelse return null;
+    var buf: [8192]u8 = undefined;
+    const stat = readIn(io, dir, "memory.stat", &buf) orelse "";
+    r.reread = (admission.parseStat(stat, "workingset_refault_file") orelse 0) *| std.heap.pageSize();
+    return r;
 }
 
 /// The jobs' parent's (`parent`): its PSI, and its own limit reached, from `memory.events.local`
@@ -153,6 +163,9 @@ pub const Window = struct {
     step: u32 = 0,
     /// When the stall under way was first found; null while none is.
     found_ms: ?i64 = null,
+    /// What was read again (`Reading.reread`) across the last window, if the limit was still being
+    /// reached at its end; else 0. `Stall.notice` takes it.
+    reread: u64 = 0,
 
     /// Sixteen intervals across the window.
     pub const slots = 17;
@@ -167,6 +180,7 @@ pub const Window = struct {
         w.len = 0;
         w.next = 0;
         w.found_ms = null;
+        w.reread = 0;
     }
 
     /// Whether a sample of `step` is due at `now_ms` (any monotonic clock in ms). A new step
@@ -197,6 +211,7 @@ pub const Window = struct {
     }
 
     fn judge(w: *Window, now_ms: i64, reading: ?Reading) ?Found {
+        w.reread = 0;
         const r = reading orelse {
             w.reset();
             return null;
@@ -212,12 +227,16 @@ pub const Window = struct {
         // At the limit across the window, and still at it now.
         if (r.limit_events <= oldest.r.limit_events) return null;
         if (prev) |p| if (r.limit_events <= p.r.limit_events) return null;
+        w.reread = r.reread -| oldest.r.reread;
         // us * 100 / (ms * 1000).
         const pct = (r.full_us -| oldest.r.full_us) / 10 / span;
         if (pct < w.pct) return null;
         return .{ .window_ms = span, .pct = @min(pct, 100) };
     }
 };
+
+const more_memory = " Give the job more memory (the lowest of RUNNER_NATIVE_MEMORY_MAX_MB, " ++
+    "RUNNER_NATIVE_MEMORY_TOTAL_MB and its container's --memory), or run fewer of its processes at once.";
 
 /// The step's error line for `f`: the job's `limit` (bytes, from its `memory.max`; null for
 /// none), and its memory `peak` (bytes) when known.
@@ -236,8 +255,7 @@ pub fn line(buf: []u8, limit: ?u64, peak: ?u64, f: Found) []const u8 {
         f.pct,
     }) catch return w.buffered();
     if (peak) |p| w.print(" The job's memory peak was {d} MB.", .{p >> 20}) catch return w.buffered();
-    w.writeAll(" Give the job more memory (RUNNER_NATIVE_MEMORY_MAX_MB), or run fewer of its " ++
-        "processes at once.") catch return w.buffered();
+    w.writeAll(more_memory) catch return w.buffered();
     return w.buffered();
 }
 
@@ -348,6 +366,11 @@ pub const Stall = struct {
     total: Window = .{},
     /// The jobs sharing it.
     beside: Neighbours = .{},
+    /// The step `notice` told last.
+    told: u32 = 0,
+
+    /// A window in which this many times the job's limit was read again is told.
+    const reread_times = 4;
 
     /// Both windows of `window_ms` at `pct`, over the job's cgroup `dir` and its parent.
     pub fn init(dir: []const u8, window_ms: u64, pct: u8) Stall {
@@ -397,6 +420,25 @@ pub const Stall = struct {
         return totalLine(buf, limit, peak, rank, found);
     }
 
+    /// After a `check` that found no stall: the line that says the step is slowed at its job's limit,
+    /// reading the same files again and again, written to `buf`. Once a step, which goes on.
+    pub fn notice(s: *Stall, io: std.Io, buf: []u8) ?[]const u8 {
+        const reread = s.window.reread;
+        s.window.reread = 0;
+        if (reread == 0 or s.told == s.window.step) return null;
+        const limit = admission.readCgroupBytes(io, s.dir orelse return null, "memory.max") orelse return null;
+        if (reread < limit *| reread_times) return null;
+        s.told = s.window.step;
+        const secs = s.window.window_ms / 1000;
+        logfmt.warn("step_memory_reread", "step={d} window_s={d} reread_mb={d} limit_mb={d}", .{
+            s.window.step, secs, reread >> 20, limit >> 20,
+        });
+        return std.fmt.bufPrint(buf, "##[warning]This step is slowed by its job's memory limit ({f}): with no " ++
+            "room to keep the files it reads, it read {f} of them again in {d} s. It goes on." ++ more_memory, .{
+            admission.gb(limit >> 20), admission.gb(reread >> 20), secs,
+        }) catch null;
+    }
+
     fn peakOf(io: std.Io, dir: []const u8) ?u64 {
         return admission.readCgroupBytes(io, dir, "memory.peak") orelse
             admission.readCgroupBytes(io, dir, "memory.current");
@@ -438,7 +480,7 @@ test "memory stall: a window stalled at the limit is found, one that only fills 
     try std.testing.expectEqualStrings("The job stalled at its memory limit (5.7 GB, " ++
         "RUNNER_NATIVE_MEMORY_MAX_MB) for 16 s: its processes spent 90% of that time waiting for " ++
         "memory, with nothing killed, so the step was stopped. The job's memory peak was 5724 MB. " ++
-        "Give the job more memory (RUNNER_NATIVE_MEMORY_MAX_MB), or run fewer of its processes at once.", line(&buf, 5870 << 20, 5724 << 20, found));
+        "Give the job more memory (the lowest of RUNNER_NATIVE_MEMORY_MAX_MB, RUNNER_NATIVE_MEMORY_TOTAL_MB and its container's --memory), or run fewer of its processes at once.", line(&buf, 5870 << 20, 5724 << 20, found));
 
     // A build at its limit whose page cache is reclaimed as it goes: its events grow, `full` hardly.
     var busy: [Window.slots * 2]Reading = undefined;

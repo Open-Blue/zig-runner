@@ -23,6 +23,8 @@ killed and does not slow the whole machine. A job that cannot be limited does no
 
 - Without swap the kernel sometimes stalls a job at its limit and never kills it. The runner stops
   a step that spends half of two minutes or more waiting for memory.
+- A step can also crawl there while one of its processes goes on. Slow is no proof that it will not
+  end, so it is told in its log which setting to raise, and not stopped.
 - When all jobs stall together, the youngest is stopped. It has done the least work, and "youngest"
   cannot change between two looks as "largest" can. Runners need not talk to agree on it.
 - Do not use `memory.high` to slow a job that cannot swap. It stalls the job.

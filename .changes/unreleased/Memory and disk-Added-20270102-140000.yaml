@@ -1,0 +1,6 @@
+component: Memory and disk
+kind: Added
+body: A step slowed by its job's memory limit, which keeps reading the same files again, says so in its log with the setting to raise.
+time: 2027-01-02T14:00:00.000000-05:00
+custom:
+    PR: "1082"

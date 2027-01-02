@@ -107,6 +107,7 @@ const heavy = [_]struct { u32, []const u8 }{
     .{ 1329, "root runner: a native checkout and an action's fetch resolve through the job's resolver, as root and as the runner user, with a Zig seed below" },
     .{ 448, "a native job cancelled by the runner at the end of any phase leaves nothing and the next job runs" },
     .{ 369, "root runner: a step stalled at its job's memory limit is stopped, saying so, and the job goes on" },
+    .{ 320, "root runner: a step that reads the same files again and again at its memory limit is told once, and goes on" },
     .{ 258, "a native job cancelled by GitHub at the end of any phase leaves nothing and the next job runs" },
     .{ 211, "native nft: a job's frames carry its veth's MAC, and cannot add or move entries of the bridge's table (#616)" },
     .{ 202, "native docker api: while job A is running, job B cannot reach A's socket, finds no other socket, and has an API of its own" },

@@ -15587,6 +15587,29 @@ test "root runner: a step that fills its page cache at its memory limit is not s
     try std.testing.expect(std.mem.indexOf(u8, filled.text, "stalled at its memory limit") == null);
 }
 
+test "root runner: a step that reads the same files again and again at its memory limit is told once, and goes on" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const parent = try testCgroup(arena, &cfg);
+    defer parent.remove(arena);
+    // Not stopped for how much of its time the kernel counts as waiting: a lone reader may be all of it.
+    stallConfig(&cfg, 100);
+    // A file a little larger than the limit, read whole time after time: each page is gone again by
+    // its next turn. 4 times the limit in the window of 24 s is 43 MB/s, which a slow disk has.
+    cfg.cgroup.memory_stall_ms = 24_000;
+    const again = testStep("dd if=/dev/zero of=big bs=1M count=320 oflag=direct status=none\n" ++
+        "end=$((SECONDS + 30)); while [ $SECONDS -lt $end ]; do dd if=big of=/dev/null bs=1M status=none; done\n" ++
+        "rm big; echo went\"\"-on");
+    const r = try runNativeJob(arena, cfg, testJob(&.{again}), .root);
+    std.debug.print("slowed job:\n{s}\n", .{r.text});
+    try expectLines(r.text, &.{"went-on"});
+    try std.testing.expectEqual(1, std.mem.count(u8, r.text, "slowed by its job's memory limit (0.2 GB)"));
+}
+
 // Off (RUNNER_NATIVE_MEMORY_STALL_SECS=0) nothing is looked at, whatever the kernel does: the
 // thrash runs to its own end.
 test "root runner: with the memory watch off, a thrashing step is never stopped for a stall" {
