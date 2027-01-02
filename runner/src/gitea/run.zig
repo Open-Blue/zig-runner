@@ -339,7 +339,7 @@ fn runJob(
     const outcome = report.jobResult(result);
     try reporter.finish(c.arena, outcome, result, result.summaries);
     counted.finished(.of(result.cancelled, result.succeeded));
-    loop.sayUnallocated(c, "gitea: task {d} '{s}' {s}", .{ t_id, jobs.jobName(job), @tagName(outcome) });
+    loop.sayUnallocated(c, "gitea: task {d} '{f}' {s}", .{ t_id, logfmt.name(jobs.jobName(job)), @tagName(outcome) });
     // The result is with the instance: the teardown can go, and the job's end is told.
     if (result.teardown) |td| if (td.run()) |p| try c.err.print("job {d} '{f}': native phases (ms): {s}\n", .{
         job.check_run_id,

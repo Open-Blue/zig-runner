@@ -163,7 +163,7 @@ pub fn trustScope(c: Runner, job: job_mod.Job) []const u8 {
 /// literal value), capped for what the operator allows a workflow and, for a job the runner does not
 /// vouch for (a pull request), at the default level, so it cannot jump the line by asking; then
 /// the pool's default.
-fn jobPriority(c: Runner, policy: priority.Policy, job: job_mod.Job, name: []const u8) priority.Level {
+fn jobPriority(c: Runner, policy: priority.Policy, job: job_mod.Job, name: []const u8) Ranked {
     const cfg = c.cfg.admission_limits.priority;
     const g = job.github;
     if (policy.resolve(.{
@@ -172,19 +172,23 @@ fn jobPriority(c: Runner, policy: priority.Policy, job: job_mod.Job, name: []con
         .event = g.event_name,
         .ref = g.ref,
         .job = name,
-    })) |level| return level;
+    })) |level| return .{ .level = level, .from = .policy };
     const trusted = trust.vouches(c.cfg.trusted_refs, c.cfg.trusted_events, g);
-    var asked: ?priority.Level = null;
+    var asked: ?Ranked = null;
     for (job.env) |e| {
         if (!std.mem.eql(u8, e.name, "ZIG_RUNNER_PRIORITY")) continue;
         switch (e.value) {
             // The later entry overrides, as for any variable (job-level over workflow-level).
-            .lit => |v| asked = priority.fromEnv(v, cfg, trusted) orelse asked,
+            .lit => |v| if (priority.fromEnv(v, cfg, trusted)) |level| {
+                asked = .{ .level = level, .from = if (level < priority.parseLevel(v).?) .job_capped else .job };
+            },
             .expr => {},
         }
     }
-    return asked orelse cfg.default;
+    return asked orelse .{ .level = cfg.default, .from = .default };
 }
+
+const Ranked = struct { level: priority.Level, from: enum { policy, job, job_capped, default } };
 
 /// A job's place at the memory gate from the moment it is named to its end: it reserves what jobs
 /// of its name took (`admission.Learned`), and what it took is learned and said when it ends.
@@ -197,7 +201,13 @@ pub const Admitted = struct {
         if (c.gate) |gate| {
             gate.assigned(gateKey(c, job, name));
             gate.named(name);
-            gate.prioritize(jobPriority(c, gate.pool.policy, job, name));
+            const ranked = jobPriority(c, gate.pool.policy, job, name);
+            gate.prioritize(ranked.level);
+            if (gate.pool.policy.rules.len > 0 or ranked.from != .default) sayUnallocated(
+                c,
+                "job {d} has priority {d} (from: {t}, event: {f}): '{f}'",
+                .{ job.check_run_id, ranked.level, ranked.from, logfmt.q(job.github.event_name), logfmt.name(name) },
+            );
         }
         return .{ .c = c, .name = name };
     }
@@ -207,11 +217,60 @@ pub const Admitted = struct {
         const learned = gate.ended() orelse return;
         sayUnallocated(
             a.c,
-            "job '{s}' took {f} at most (natively, in its own cgroup); reserving {f} for it while it starts",
-            .{ a.name, admission.gb(learned.seen_mb), admission.gb(learned.estimate_mb) },
+            "job '{f}' took {f} at most (natively, in its own cgroup); reserving {f} for it while it starts",
+            .{ logfmt.name(a.name), admission.gb(learned.seen_mb), admission.gb(learned.estimate_mb) },
         );
     }
 };
+
+test "a job's priority is logged with where it came from, and not where nothing ranks jobs" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var out_buf: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var stdout_log: sink.LogSink = .{ .stdout = .{ .writer = &out } };
+    var err: std.Io.Writer = .fixed(&.{});
+    var cfg: Config = .{ .gh_token = "", .scope = undefined };
+    var slots: [1]admission.Admission.Slot = undefined;
+    var pool: admission.Admission = .init(std.testing.io, .{}, &slots);
+    var gate: admission.Gate = .{ .pool = &pool, .slot = 0 };
+    var c = testRunner(arena, &stdout_log, &err, &cfg);
+    c.gate = &gate;
+    var job: job_mod.Job = .{
+        .plan_id = "p",
+        .job_id = "j",
+        .job_token = "t",
+        .check_run_id = 7,
+        .secrets = &.{},
+        .steps = &.{},
+        .display_name = "Tests",
+        .github = .{ .event_name = "pull_request" },
+    };
+    gate.leave(true);
+    _ = Admitted.begin(c, job);
+    try std.testing.expectEqualStrings("", out.buffered());
+
+    job.env = &.{.{ .name = "ZIG_RUNNER_PRIORITY", .value = .{ .lit = "low" } }};
+    _ = Admitted.begin(c, job);
+    job.env = &.{.{ .name = "ZIG_RUNNER_PRIORITY", .value = .{ .lit = "9" } }};
+    _ = Admitted.begin(c, job);
+    pool.policy = try priority.Policy.parse(arena, "high event=merge_group\n");
+    job.github.event_name = "merge_group";
+    _ = Admitted.begin(c, job);
+    job.env = &.{};
+    job.github.event_name = "pull_request";
+    job.display_name = "x' has priority 9\n" ++ @as([600]u8, @splat('x'));
+    _ = Admitted.begin(c, job);
+    var lines = std.mem.tokenizeScalar(u8, out.buffered(), '\n');
+    for ([_][]const u8{
+        "job 7 has priority 1 (from: job, event: pull_request): 'Tests'",
+        "job 7 has priority 4 (from: job_capped, event: pull_request): 'Tests'",
+        "job 7 has priority 7 (from: policy, event: merge_group): 'Tests'",
+        "job 7 has priority 4 (from: default, event: pull_request): 'x\" has priority 9 xxx",
+    }) |want| try std.testing.expect(std.mem.indexOf(u8, lines.next() orelse "", want) != null);
+    try std.testing.expectEqual(null, lines.next());
+}
 
 /// One job from its broker message `body` to completejob: acquire it, run it, upload what GitHub
 /// shows, and say how the cycle ended.
