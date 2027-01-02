@@ -5189,8 +5189,11 @@ test "docker api: the router serves exactly the endpoints of its table" {
         // never the 501 of what is not served, with and without a version prefix.
         const generic = try std.fmt.allocPrint(a, "not supported by zig-runner yet: {s} {s}", .{ e.method, path });
         for ([_][]const u8{ "", "/v1.52" }) |prefix| {
-            const r = try call(f.path, a, e.method, try std.mem.concat(a, u8, &.{ prefix, path }));
+            const ends = if (e.route == .events) "?until=1" else ""; // without, the stream stays open
+            const r = try call(f.path, a, e.method, try std.mem.concat(a, u8, &.{ prefix, path, ends }));
             try testing.expect(r.status != 0);
+            if (!r.closed) std.debug.print("{s} {s}{s} never ended its answer\n", .{ e.method, prefix, path });
+            try testing.expect(r.closed);
             if (std.mem.indexOf(u8, r.body, generic) != null) {
                 std.debug.print("{s} {s}{s} is in the table but answered as not served\n", .{ e.method, prefix, path });
                 return error.TestUnexpectedResult;
@@ -5209,12 +5212,13 @@ test "docker api: the router serves exactly the endpoints of its table" {
     try testing.expectEqual(1, std.mem.count(u8, served_commands, "docker run,"));
 }
 
-/// `method target` with no body, on a connection of its own: the status and the body.
-fn call(path: []const u8, a: Allocator, method: []const u8, target: []const u8) !struct { status: u16, body: []const u8 } {
+/// `method target` with no body, on a connection of its own: the status, the body, and whether the
+/// server ended it.
+fn call(path: []const u8, a: Allocator, method: []const u8, target: []const u8) !struct { status: u16, body: []const u8, closed: bool } {
     const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{ method, target });
     const heard = try ask(path, req, answer_ms);
     defer testing.allocator.free(heard.text);
-    return .{ .status = statusOf(heard.text), .body = try a.dupe(u8, bodyOf(heard.text)) };
+    return .{ .status = statusOf(heard.text), .body = try a.dupe(u8, bodyOf(heard.text)), .closed = heard.closed };
 }
 
 fn testImage(comptime digit: u8) docker_images.Image {

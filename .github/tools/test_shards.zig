@@ -20,7 +20,8 @@
 //! test (a `--test-filter`), runs the binary itself, as without this program.
 //! `--names` only prints the binary's test names, one a line, as `.github/scripts/lint/test-files.sh`
 //! compares them with the source's. ZIG_TEST_SHARDS=N sets the number of shards; the default is the
-//! cores this process may use, fewer where the memory it may use (its cgroup's memory.max and those
+//! cores this process may use (`max_shards_tsan` at most under ThreadSanitizer), fewer where the
+//! memory it may use (its cgroup's memory.max and those
 //! above it, MemAvailable) holds fewer at what a shard needs (`shardsInMemory`; ZIG_TEST_SHARD_MB
 //! sets that), and one line says which and why.
 //! ZIG_TEST_PART=K/N runs only part K of N, so N machines share a suite (CI's native tests as root,
@@ -321,6 +322,10 @@ const leaves_state = [_][]const u8{};
 
 /// Past this the shards only compete with each other: what is left to wait for is the slowest test.
 const max_shards = 32;
+/// Under ThreadSanitizer more are slower and bigger. One build on two machines (2027-01-02): with 16
+/// CPUs, 8 shards took 114-131 s and 3.7 GB, 12 took 77 s and 5.2 GB, 16 took 65-67 s and 6.5 GB;
+/// with 32, 16 shards took 57-68 s and 7.4 GB, 24 took 73 s and 9.5 GB, 32 took 69-93 s and 12.4 GB.
+const max_shards_tsan = 16;
 
 const Run = struct {
     io: Io,
@@ -425,7 +430,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     const tsan = if (init.environ_map.get("ZIG_TEST_SANITIZE_THREAD")) |v| std.mem.eql(u8, v, "1") else false;
-    const wanted = try shardsInMemory(arena, io, init.environ_map, try shardCount(init.environ_map), tsan);
+    const wanted = try shardsInMemory(arena, io, init.environ_map, try shardCount(init.environ_map, tsan), tsan);
     const part = try partOf(init.environ_map);
     const least = try leastPassed(init.environ_map);
     const age_s = ageOf(init.environ_map);
@@ -855,21 +860,30 @@ fn partOf(environ_map: *const std.process.Environ.Map) !?Part {
     return error.InvalidPart;
 }
 
-/// ZIG_TEST_SHARDS, or the cores this process may use. Twice as many were faster (on 4 cores of an
+/// ZIG_TEST_SHARDS, or the cores this process may use, no more than `max_shards_tsan` under
+/// ThreadSanitizer. Twice as many as the cores were faster (on 4 cores of an
 /// arm64 VM, native tests skipped: 27 s with 4 shards, 15 s with 8; on 4 x86_64 CPUs with them,
 /// rootless: 88 s and 56 s), but native tests fail beside so many: the step cache's (a layer
 /// missed that the test takes as durable) in 2 runs of 10, and on main a forked step's cancel in
 /// 1 of 4. Measured 2026-12-14; none failed with as many shards as cores.
-fn shardCount(environ_map: *const std.process.Environ.Map) !usize {
+fn shardCount(environ_map: *const std.process.Environ.Map, tsan: bool) !Wanted {
     if (environ_map.get("ZIG_TEST_SHARDS")) |text| {
         const n = std.fmt.parseUnsigned(usize, text, 10) catch 0;
         if (n == 0) {
             std.debug.print("ZIG_TEST_SHARDS={s}: a number of shards, 1 or more\n", .{text});
             return error.InvalidShards;
         }
-        return n;
+        return .{ .n = n, .why = "ZIG_TEST_SHARDS" };
     }
-    return @min(std.Thread.getCpuCount() catch 1, max_shards);
+    return wantedOn(std.Thread.getCpuCount() catch 1, tsan);
+}
+
+/// How many shards to run if memory allows, and what says so.
+const Wanted = struct { n: usize, why: []const u8 = "CPUs" };
+
+fn wantedOn(cpus: usize, tsan: bool) Wanted {
+    if (tsan and cpus > max_shards_tsan) return .{ .n = max_shards_tsan, .why = "at most under ThreadSanitizer" };
+    return .{ .n = @min(cpus, max_shards) };
 }
 
 // The shards that fit in memory.
@@ -993,7 +1007,7 @@ fn memAvailableMb(text: []const u8) ?u64 {
     return null;
 }
 
-/// The shards that fit: no more than `wanted` (the cores, or ZIG_TEST_SHARDS), and no more than
+/// The shards that fit: no more than `wanted` (`Wanted`), and no more than
 /// the memory left after `reserve_mb` holds at `shard_mb` each; one at least, however little
 /// there is, as a job fails only where there is no room for the tests at all. Unknown memory
 /// leaves `wanted`.
@@ -1024,40 +1038,39 @@ fn shardsInMemory(
     arena: std.mem.Allocator,
     io: Io,
     environ_map: *const std.process.Environ.Map,
-    wanted: usize,
+    wanted: Wanted,
     tsan: bool,
 ) !usize {
     const shard_mb = try shardMb(environ_map, tsan);
     var root = Io.Dir.cwd().openDir(io, "/", .{}) catch null;
     defer if (root) |*r| r.close(io);
     const memory = if (root) |r| memoryLimit(arena, io, r) else null;
-    const fit = fitShards(wanted, memory, shard_mb);
+    const fit = fitShards(wanted.n, memory, shard_mb);
     const asked = environ_map.get("ZIG_TEST_SHARDS") != null;
-    const chosen = if (asked) wanted else fit;
+    const chosen = if (asked) wanted.n else fit;
     var buf: [256]u8 = undefined;
     std.debug.print("test shards: {s}\n", .{describeShards(&buf, chosen, wanted, asked, memory, shard_mb)});
     return chosen;
 }
 
 /// The line `shardsInMemory` prints, after "test shards: ".
-fn describeShards(buf: []u8, chosen: usize, wanted: usize, asked: bool, memory: ?Memory, shard_mb: u64) []const u8 {
-    const why = if (asked) "ZIG_TEST_SHARDS" else "CPUs";
+fn describeShards(buf: []u8, chosen: usize, wanted: Wanted, asked: bool, memory: ?Memory, shard_mb: u64) []const u8 {
     const m = memory orelse
-        return std.fmt.bufPrint(buf, "{d} ({d} {s}; memory unknown)", .{ chosen, wanted, why }) catch "";
-    const fit = fitShards(wanted, memory, shard_mb);
+        return std.fmt.bufPrint(buf, "{d} ({d} {s}; memory unknown)", .{ chosen, wanted.n, wanted.why }) catch "";
+    const fit = fitShards(wanted.n, memory, shard_mb);
     const gb_limit = @as(f64, @floatFromInt(m.mb)) / 1024;
     const gb_shard = @as(f64, @floatFromInt(shard_mb)) / 1024;
     const gb_reserve = @as(f64, @floatFromInt(reserve_mb)) / 1024;
-    if (fit >= wanted)
+    if (fit >= wanted.n)
         return std.fmt.bufPrint(buf, "{d} ({d} {s}; {d:.1} GB {s} has room for them at {d:.2} GB a shard, {d:.1} GB kept back)", .{
-            chosen, wanted, why, gb_limit, m.source, gb_shard, gb_reserve,
+            chosen, wanted.n, wanted.why, gb_limit, m.source, gb_shard, gb_reserve,
         }) catch "";
     if (asked)
         return std.fmt.bufPrint(buf, "{d} (ZIG_TEST_SHARDS, as asked, though {d:.1} GB {s} has room for {d} at {d:.2} GB a shard, {d:.1} GB kept back)", .{
             chosen, gb_limit, m.source, fit, gb_shard, gb_reserve,
         }) catch "";
-    return std.fmt.bufPrint(buf, "{d} ({d} CPUs, {d:.1} GB {s} at {d:.2} GB a shard, {d:.1} GB kept back)", .{
-        chosen, wanted, gb_limit, m.source, gb_shard, gb_reserve,
+    return std.fmt.bufPrint(buf, "{d} ({d} {s}, {d:.1} GB {s} at {d:.2} GB a shard, {d:.1} GB kept back)", .{
+        chosen, wanted.n, wanted.why, gb_limit, m.source, gb_shard, gb_reserve,
     }) catch "";
 }
 
@@ -1146,22 +1159,32 @@ test "fitShards: the cores where memory is plenty, fewer where it is not, never 
     try std.testing.expectEqual(@as(usize, 10), fitShards(10, null, shard_mb_tsan));
 }
 
+test "ThreadSanitizer's shards stop at the most that are faster, and the line says so" {
+    try std.testing.expectEqual(@as(usize, 32), wantedOn(32, false).n);
+    try std.testing.expectEqual(@as(usize, 4), wantedOn(4, true).n);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "16 (16 at most under ThreadSanitizer; 22.9 GB MemAvailable has room for them at 0.63 GB a shard, 1.0 GB kept back)",
+        describeShards(&buf, 16, wantedOn(32, true), false, .{ .mb = 23450, .source = "MemAvailable" }, shard_mb_tsan),
+    );
+}
+
 test "the shards line says what was chosen and why" {
     var buf: [256]u8 = undefined;
     const rock: Memory = .{ .mb = 5324, .source = "memory.max" };
     try std.testing.expectEqualStrings(
         "6 (14 CPUs, 5.2 GB memory.max at 0.63 GB a shard, 1.0 GB kept back)",
-        describeShards(&buf, 6, 14, false, rock, shard_mb_tsan),
+        describeShards(&buf, 6, .{ .n = 14 }, false, rock, shard_mb_tsan),
     );
     try std.testing.expectEqualStrings(
         "32 (32 CPUs; 28.2 GB memory.max has room for them at 0.63 GB a shard, 1.0 GB kept back)",
-        describeShards(&buf, 32, 32, false, .{ .mb = 28876, .source = "memory.max" }, shard_mb_tsan),
+        describeShards(&buf, 32, .{ .n = 32 }, false, .{ .mb = 28876, .source = "memory.max" }, shard_mb_tsan),
     );
     try std.testing.expectEqualStrings(
         "14 (ZIG_TEST_SHARDS, as asked, though 5.2 GB memory.max has room for 6 at 0.63 GB a shard, 1.0 GB kept back)",
-        describeShards(&buf, 14, 14, true, rock, shard_mb_tsan),
+        describeShards(&buf, 14, .{ .n = 14, .why = "ZIG_TEST_SHARDS" }, true, rock, shard_mb_tsan),
     );
-    try std.testing.expectEqualStrings("4 (4 CPUs; memory unknown)", describeShards(&buf, 4, 4, false, null, shard_mb_tsan));
+    try std.testing.expectEqualStrings("4 (4 CPUs; memory unknown)", describeShards(&buf, 4, .{ .n = 4 }, false, null, shard_mb_tsan));
 }
 
 test "ZIG_TEST_SHARD_MB sets a shard's memory, ThreadSanitizer's default otherwise" {
