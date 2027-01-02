@@ -1,0 +1,6 @@
+component: Running the runner
+kind: Added
+body: Where a rule file or a job sets a priority, the log names each job's level and where it came from.
+time: 2027-01-02T21:00:00.000000-05:00
+custom:
+    PR: "1087"

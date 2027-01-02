@@ -1643,8 +1643,8 @@ pub const Listener = struct {
             },
             .assigned => if (j.request_id == 0 or !l.known(j.request_id)) {
                 const name = if (j.display_name.len > 0) j.display_name else "(not named)";
-                sayUnallocated(l.c, "scale set '{s}' was assigned job '{s}' of {s}", .{
-                    cfg.scale_set, name, j.repository,
+                sayUnallocated(l.c, "scale set '{s}' was assigned job '{f}' of {s}", .{
+                    cfg.scale_set, logfmt.name(name), j.repository,
                 });
             },
             .completed => {
@@ -1720,13 +1720,13 @@ pub const Listener = struct {
                 .ahead_mb = ahead_mb,
             })) {
                 .admitted => {},
-                .forced => |h| sayUnallocated(l.c, "job '{s}' is acquired without the room it " ++
-                    "asks for, as nothing else runs or is about to: {f}", .{ w.name(), h }),
+                .forced => |h| sayUnallocated(l.c, "job '{f}' is acquired without the room it " ++
+                    "asks for, as nothing else runs or is about to: {f}", .{ logfmt.name(w.name()), h }),
                 .held => |h| {
                     // Not this machine's to run for as long as it is drained, whatever its room.
                     if (h == .drained) break;
-                    if (!w.told) sayUnallocated(l.c, "job '{s}' waits in GitHub's queue for " ++
-                        "room in memory: {f}", .{ w.name(), h });
+                    if (!w.told) sayUnallocated(l.c, "job '{f}' waits in GitHub's queue for " ++
+                        "room in memory: {f}", .{ logfmt.name(w.name()), h });
                     w.told = true;
                     // The first that waits keeps its room from the ones behind it.
                     if (ahead_mb == 0)
@@ -1760,7 +1760,7 @@ pub const Listener = struct {
             } else {
                 l.recent[l.recent_at] = id;
                 l.recent_at = (l.recent_at + 1) % l.recent.len;
-                sayUnallocated(l.c, "acquired job '{s}' (request {d})", .{ l.line[i].name(), id });
+                sayUnallocated(l.c, "acquired job '{f}' (request {d})", .{ logfmt.name(l.line[i].name()), id });
                 try l.hand(arena, id);
             }
             l.remove(i);
