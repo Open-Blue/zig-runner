@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Added
+body: A pull request the runner does not vouch for keeps what Zig and cargo built for its own next run on that machine. Before, each of its jobs compiled everything again.
+time: 2027-01-02T00:00:00.000000-05:00
+custom:
+    PR: "1080"

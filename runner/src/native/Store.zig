@@ -2358,6 +2358,11 @@ pub const Ids = struct {
 pub fn unshift(arena: Allocator, io: std.Io, p: []const u8, ids: Ids) !void {
     const root = try openRoot(arena, p);
     defer _ = linux.close(root);
+    return unshiftFrom(arena, io, root, ids);
+}
+
+/// `unshift` of the tree whose root is open as `root`.
+pub fn unshiftFrom(arena: Allocator, io: std.Io, root: linux.fd_t, ids: Ids) !void {
     var st: linux.Statx = undefined;
     if (linux.errno(linux.statx(root, "", linux.AT.EMPTY_PATH, stat_mask, &st)) != .SUCCESS)
         return error.Stat;
