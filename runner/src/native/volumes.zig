@@ -4,7 +4,7 @@
 //!
 //! The volumes' names, paths and rules are `set_up.zig`'s:
 //! one per package manager the job uses (`set_up.cachesUsed`), the tool cache for every job,
-//! Zig's package tarballs under its global cache, Zig's local cache in the `repo` scope only, and
+//! Zig's package tarballs under its global cache, Zig's local cache (`set_up.builtPrefix`), and
 //! uv's project environment inside uv's volume. Each lives under the store at
 //! `volumes/<owner>/<repository>/<scope>/<name>[/<image>][/runner]`, so the `repo` and
 //! `untrusted` scopes of `set_up.packageCacheScope` are separate directory trees: an untrusted
@@ -680,7 +680,7 @@ pub const Plan = struct {
     idle_other: ?linux.fd_t = null,
     /// Zig's local cache volume, when its generations are rolled (`zig_local_cache_max_mb`).
     zig_local_roll: ?[]const u8 = null,
-    /// The job's slot of the repository's cargo target cache (`cargoSlot`), held exclusively for
+    /// The job's slot of its cargo target cache (`cargoSlot`), held exclusively for
     /// the job: its directory, which no step sees.
     cargo_slot: ?[]const u8 = null,
     /// The volume of the `builtin.zig` files the local cache's manifests name, bound once the
@@ -1005,15 +1005,18 @@ pub fn plan(
         .{ .name = "UV_VENV_CLEAR", .value = "1" },
     });
 
+    const built = try set_up.builtPrefix(arena, scope, job.github);
+    // Its mount is in every layer's key: a pull request's job without Zig shares its layers instead.
+    const zig_built = if (std.mem.eql(u8, scope, "repo") or set_up.usesZig(job)) built else null;
     if (opts.zig_local_cache) {
         try p.early_env.append(arena, .{
             .name = "ZIG_LOCAL_CACHE_DIR",
             .value = set_up.zigLocalCacheEnv(as_runner, opts.zig_local_cache_max_mb),
         });
-        // Shared only between the jobs the runner vouches for (`set_up.zigLocalShared`): Zig
-        // runs what it finds there without checking it.
-        if (std.mem.eql(u8, scope, "repo")) {
-            const key = [_][]const u8{ repo_owner, repo_name, scope, zig_local_part };
+        // Zig runs what it finds there without checking it, so not every job shares it.
+        if (zig_built) |prefix| {
+            const local_part = try std.mem.concat(arena, u8, &.{ prefix, zig_local_part });
+            const key = [_][]const u8{ repo_owner, repo_name, scope, local_part };
             const keyed = if (as_runner)
                 try std.mem.concat(arena, []const u8, &.{ &key, &.{job_steps.runner_user} })
             else
@@ -1031,7 +1034,8 @@ pub fn plan(
             if (opts.zig_local_cache_max_mb > 0) p.zig_local_roll = v.dir;
             // The `builtin.zig` files its manifests name, which Zig keeps in the global cache
             // that is otherwise the job's own (`set_up.zigBuiltinDir`).
-            const builtin_key = [_][]const u8{ repo_owner, repo_name, scope, "zig-builtin" };
+            const builtin_part = try std.mem.concat(arena, u8, &.{ prefix, "zig-builtin" });
+            const builtin_key = [_][]const u8{ repo_owner, repo_name, scope, builtin_part };
             const builtin_keyed = if (as_runner)
                 try std.mem.concat(arena, []const u8, &.{ &builtin_key, &.{job_steps.runner_user} })
             else
@@ -1050,16 +1054,16 @@ pub fn plan(
             "untrusted jobs)");
     }
 
-    // Cargo's target directories, kept for the jobs the runner vouches for and that may run cargo:
-    // those that name it, and Zig jobs (`set_up.cachesUsedIn`). What cargo compiled runs in later
-    // jobs unchecked, as Zig's `o/` does, so an untrusted job's stay in its own workspace.
-    if (opts.cargo_target_cache and std.mem.eql(u8, scope, "repo") and usesCargo(used)) {
-        if (try cargoSlot(arena, io, store, repo_owner, repo_name, scope, as_runner, wait)) |v| {
+    // Cargo's target directories, for the jobs that may run cargo: those that name it, and Zig jobs
+    // (`set_up.cachesUsedIn`). What cargo compiled runs in later jobs unchecked, as Zig's `o/` does.
+    if (opts.cargo_target_cache and (usesCargo(used) or set_up.usesZig(job))) if (built) |prefix| {
+        const part = try std.mem.concat(arena, u8, &.{ prefix, "cargo-target" });
+        if (try cargoSlot(arena, io, store, &.{ repo_owner, repo_name, scope, part }, as_runner, wait)) |v| {
             try p.held.append(arena, v);
             p.cargo_slot = v.dir;
-        } else try p.notes.append(arena, "Cargo target cache: every slot of this repository's " ++
+        } else try p.notes.append(arena, "Cargo target cache: every slot " ++
             "is in use by other jobs; this job builds in its own workspace");
-    }
+    };
 
     if (set_up.usesZig(job)) {
         const unverified = if (opts.zig_seeds_unverified.len == 0) "" else try std.fmt.allocPrint(
@@ -1079,9 +1083,9 @@ pub fn plan(
     return p;
 }
 
-/// How many jobs of one repository, scope and step user keep cargo target directories at once:
-/// each holds a slot of its own (`cargoSlot`), so no job's `target/` changes under it, and a
-/// matrix's jobs each find one their kind left. A job past them builds in its own workspace.
+/// How many jobs of one repository, scope (or pull request) and step user keep cargo target
+/// directories at once: each holds a slot of its own (`cargoSlot`), so no job's `target/` changes
+/// under it, and a matrix's jobs each find one their kind left. A job past them builds in its own workspace.
 const cargo_slots = 4;
 
 fn usesCargo(used: [set_up.package_cache_dirs.len]bool) bool {
@@ -1090,7 +1094,7 @@ fn usesCargo(used: [set_up.package_cache_dirs.len]bool) bool {
     return false;
 }
 
-/// The first free slot of the repository's cargo target cache, taken for the job (`Sharing.lease`),
+/// The first free slot of the cargo target cache `of`, taken for the job (`Sharing.lease`),
 /// or null when every one is held. A slot is a volume, so the store's eviction keeps it under
 /// `RUNNER_NATIVE_VOLUMES_MAX_MB` with the others, but it is never bound into a step: the runner
 /// moves what it holds into the job's layers and back (`Backend.takeCargoTargets`), so its files
@@ -1099,16 +1103,14 @@ fn cargoSlot(
     arena: Allocator,
     io: std.Io,
     store: []const u8,
-    repo_owner: []const u8,
-    repo_name: []const u8,
-    scope: []const u8,
+    of: *const [4][]const u8,
     as_runner: bool,
     wait: Wait,
 ) !?Volume {
     const user = if (as_runner) job_steps.runner_user else "root";
     for (0..cargo_slots) |n| {
         const slot = try std.fmt.allocPrint(arena, "{s}-{d}", .{ user, n });
-        const key = [_][]const u8{ repo_owner, repo_name, scope, "cargo-target", slot };
+        const key = of.* ++ [_][]const u8{slot};
         return openWaiting(arena, io, store, &key, .lease, null, wait) catch |e| switch (e) {
             error.VolumeBusy => continue,
             else => return e,
@@ -1514,6 +1516,26 @@ test "native volumes: the job's caches, by scope and step user, as the Dagger ba
     var untrusted_cargo = try plan(arena, io, store, cargo_opts, "untrusted", job, job_steps.default_image, true, false, null);
     try std.testing.expect(untrusted_cargo.cargo_slot == null);
     untrusted_cargo.release(io);
+    // A pull request's jobs share what they built with each other (a Zig job's cargo too, which it
+    // need not name), and with no other pull request.
+    var pr_job = testing.testJob(&.{testing.testStep("zig build test")});
+    pr_job.github.repository = "o/r";
+    pr_job.github.event_name = "pull_request";
+    for ([_][]const u8{ "7", "8" }) |number| {
+        pr_job.github.ref = try std.fmt.allocPrint(arena, "refs/pull/{s}/merge", .{number});
+        var pr = try plan(arena, io, store, cargo_opts, "untrusted", pr_job, job_steps.default_image, true, false, null);
+        defer pr.release(io);
+        const base = try std.fmt.allocPrint(arena, "/volumes/o/r/untrusted/pr-{s}-", .{number});
+        for ([_]?[]const u8{ pr.cargo_slot, pr.zig_local_roll, if (pr.zig_builtin) |b| b.host else null }) |kept|
+            try std.testing.expect(std.mem.indexOf(u8, kept orelse return error.NotKept, base) != null);
+    }
+    var no_zig = testing.testJob(&.{testing.testStep("make")});
+    no_zig.github.repository = "o/r";
+    no_zig.github.event_name = "pull_request";
+    no_zig.github.ref = "refs/pull/7/merge";
+    var bare = try plan(arena, io, store, cargo_opts, "untrusted", no_zig, job_steps.default_image, true, false, null);
+    defer bare.release(io);
+    for (bare.binds.items) |b| try std.testing.expect(std.mem.indexOf(u8, b.host, "/pr-7-") == null);
     try std.testing.expect(trusted.zig_local_roll != null);
     // Not what v1.5.0 and older kept.
     try std.testing.expect(std.mem.endsWith(u8, trusted.zig_local_roll.?, "/volumes/o/r/repo/zig-local-2/runner"));

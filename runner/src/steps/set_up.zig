@@ -339,7 +339,7 @@ pub fn runnerCachePath(arena: Allocator, i: usize) ![]const u8 {
 }
 
 /// Where Zig's local cache (`.zig-cache`) is mounted with `zig_local_cache`, instead of the workspace,
-/// which goes with the job. The volume is per repository (and apart for forks' pull requests), and
+/// which goes with the job. Whose jobs share the volume is `builtPrefix`'s to say, and
 /// Zig locks its cache entries, so jobs running at once share it safely.
 pub fn zigLocalCacheDir(as_runner: bool) []const u8 {
     return if (as_runner) runner_home ++ "/.cache/zig-local" else "/root/.cache/zig-local";
@@ -417,7 +417,7 @@ pub const zig_builtin_seed_script =
 /// Zig names these files in the *local* cache's manifests, so with the local cache in a volume and
 /// this directory in the job's own container, every job found them gone and recompiled everything
 /// the local cache held. It has a volume of its own, in the jobs that keep the local cache
-/// (`zigLocalShared`): what Zig reads from it is as trusted as the local cache's `o/`.
+/// (`builtPrefix`): what Zig reads from it is as trusted as the local cache's `o/`.
 pub fn zigBuiltinDir(arena: Allocator, as_runner: bool) ![]const u8 {
     for (package_cache_dirs, 0..) |d, i| if (std.mem.eql(u8, d.name, zig_packages)) {
         const path = if (as_runner) try runnerCachePath(arena, i) else d.path;
@@ -999,6 +999,47 @@ pub fn packageCacheScope(
     const head = expr.evalString(arena, path, .{ .contexts = &ctxs }) catch "";
     if (head.len == 0) return if (event_path == null) "repo" else "untrusted";
     return if (std.ascii.eqlIgnoreCase(head, repository)) "repo" else "untrusted";
+}
+
+/// What starts the names of the volumes that keep what a job in `scope` compiled, which later jobs
+/// run unchecked, or null for a job that leaves them nothing. The jobs of the `repo` scope share
+/// theirs; a pull request's are its own. The merge queue's are nobody's: it must not merge on what a
+/// pull request built. Nor are those of any other event on a pull request (`pull_request_target`),
+/// which may hold secrets. The forge writes the event and the ref.
+pub fn builtPrefix(arena: Allocator, scope: []const u8, github: job_mod.Github) !?[]const u8 {
+    if (std.mem.eql(u8, scope, "repo")) return "";
+    if (!std.mem.eql(u8, github.event_name, "pull_request")) return null;
+    const ref = github.ref;
+    const start = "refs/pull/";
+    if (!std.mem.startsWith(u8, ref, start)) return null;
+    const rest = ref[start.len..];
+    const number = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse return null];
+    if (number.len == 0) return null;
+    for (number) |c| if (!std.ascii.isDigit(c)) return null;
+    return try std.fmt.allocPrint(arena, "pr-{s}-", .{number});
+}
+
+test "what a job built is kept for the repository's jobs, or for its pull request's" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "repo", "refs/heads/main", "" },
+        .{ "repo", "refs/pull/7/merge", "" },
+        .{ "untrusted", "refs/pull/7/merge", "pr-7-" },
+        .{ "untrusted", "refs/pull/7/head", "pr-7-" },
+        .{ "untrusted", "refs/pull/7", null },
+        .{ "untrusted", "refs/pull//merge", null },
+        .{ "untrusted", "refs/pull/7-zig/merge", null },
+        .{ "untrusted", "refs/heads/main", null },
+        .{ "untrusted", "refs/heads/refs/pull/7/merge", null },
+        .{ "untrusted", "refs/heads/gh-readonly-queue/main/pr-7-abc", null },
+        .{ "untrusted", "", null },
+    }) |case| {
+        const got = try builtPrefix(a.allocator(), case[0], .{ .event_name = "pull_request", .ref = case[1] });
+        if (case[2]) |want| try std.testing.expectEqualStrings(want, got orelse "(null)") else try std.testing.expectEqual(null, got);
+    }
+    for ([_][]const u8{ "pull_request_target", "merge_group", "issue_comment", "" }) |event|
+        try std.testing.expectEqual(null, try builtPrefix(a.allocator(), "untrusted", .{ .event_name = event, .ref = "refs/pull/7/merge" }));
 }
 
 test "a job shares the repository's volumes only when the code it runs is the repository's own" {

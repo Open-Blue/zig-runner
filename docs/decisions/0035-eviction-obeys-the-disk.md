@@ -19,6 +19,9 @@ used in the last day stays even if the limit is passed. Below the free-space flo
 (`RUNNER_NATIVE_MIN_FREE_PCT`, 10 % by default), things go however recently they were used, until
 the floor is met. Only what a running job holds stays.
 
+What pull requests built may take half the volumes' limit together, used today or not: each pull
+request adds volumes of its own.
+
 ## What follows
 
 - Whatever a job uses from the store, it must hold by a shared lock until it ends. A path without a

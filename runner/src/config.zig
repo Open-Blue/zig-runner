@@ -279,7 +279,8 @@ pub const Config = struct {
     /// (`RUNNER_NATIVE_STORE_MAX_MB`, `native/Store.zig`).
     native_store_max_mb: u64 = NativeStore.default_max_bytes / (1024 * 1024),
     /// Past this many MiB, the native cache volumes that went longest unused go
-    /// (`RUNNER_NATIVE_VOLUMES_MAX_MB`, 0 for no cap, `native/evict.zig`).
+    /// (`RUNNER_NATIVE_VOLUMES_MAX_MB`, 0 for no cap, `native/evict.zig`); what pull requests built
+    /// may take half of it.
     native_volumes_max_mb: u64 = native_evict.default_volumes_max_bytes / (1024 * 1024),
     /// Past this many MiB of images, provisioned rootfs and Zig cache seeds together, those that
     /// went longest unused go (`RUNNER_NATIVE_IMAGES_MAX_MB`, 0 for no cap, `native/evict.zig`).
@@ -334,7 +335,7 @@ pub const Config = struct {
     /// Keep Zig's local cache (`.zig-cache`) between jobs, in a cache volume of its own: about 1.2 s
     /// off every `zig build test` of zig-runner itself, and 4-6 s when the previous build of the
     /// repository had the same source. On by default since the size limit below keeps it bounded;
-    /// only the jobs the runner vouches for share it (`set_up.zigLocalShared`).
+    /// shared by the jobs the runner vouches for, or by one pull request's (`set_up.builtPrefix`).
     zig_local_cache: bool = true,
     /// With `zig_local_cache`, the size in MB past which Zig's local cache starts over, whole, in a
     /// new generation of its volume (`set_up.zig`, `zig_local_roll_script`): Zig grows it by about
@@ -342,7 +343,7 @@ pub const Config = struct {
     /// grow, in the volume's root as before.
     zig_local_cache_max_mb: u32 = 4096,
     /// Keep the cargo target directories a job's workspace has (`target/`, or wherever a build put
-    /// one inside the workspace) between the jobs the runner vouches for, so cargo does not compile
+    /// one inside the workspace) between the jobs that share Zig's, so cargo does not compile
     /// again what did not change (about 25 s of a zig-runner CI job). The workspace's `target/`
     /// stays a real directory with the output in it: the cache is a layer below the job's, moved in
     /// when the job starts and back when it ends (`Backend.takeCargoTargets`), so nothing a

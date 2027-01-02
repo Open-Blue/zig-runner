@@ -3350,7 +3350,7 @@ fn takeCargoTargets(b: *Backend) !?[]const u8 {
     if (moved.items.len == 0) return null;
     b.cargo_layer = layer;
     b.cargo_targets = moved.items;
-    return try std.fmt.allocPrint(arena, "Cargo target cache: {s} as this repository's " ++
+    return try std.fmt.allocPrint(arena, "Cargo target cache: {s} as " ++
         "earlier jobs left {s}", .{
         try std.mem.join(arena, ", ", moved.items),
         if (moved.items.len == 1) "it" else "them",
@@ -3470,9 +3470,9 @@ fn keepCargoTargetsIn(b: *Backend, slot: []const u8) !void {
         // given the canonical ids a layer has (`Store.unshift`) before it is linked in.
         if (b.how.userns == .mapped) for (b.layers.items) |l| {
             if (l.canonical) continue;
-            const there = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ l.path, ws_rel, rel });
-            cwd.access(io, there, .{}) catch continue;
-            try Store.unshift(arena, io, there, b.slotIds());
+            const there = try openInLayer(arena, l.path, &.{ ws_rel, rel }) orelse continue;
+            defer _ = std.os.linux.close(there);
+            try Store.unshiftFrom(arena, io, there, b.slotIds());
         };
         const bottom_first = try arena.dupe(std.os.linux.fd_t, e.dirs);
         std.mem.reverse(std.os.linux.fd_t, bottom_first);
@@ -3496,6 +3496,17 @@ fn keepCargoTargetsIn(b: *Backend, slot: []const u8) !void {
     logfmt.info("cargo_targets", "backend=native kept={d} empty={d}", .{ kept, empty });
 }
 
+/// The directory at `parts` in the layer `layer`, or null. A step wrote the layer, so a link on
+/// the way could lead out of it, to the host's files: none is followed.
+fn openInLayer(arena: Allocator, layer: []const u8, parts: []const []const u8) !?std.os.linux.fd_t {
+    const root = try Store.openRoot(arena, layer);
+    defer _ = std.os.linux.close(root);
+    return Store.openRel(arena, root, try std.fs.path.join(arena, parts)) catch |e| switch (e) {
+        error.OpenDir => null,
+        else => |err| return err,
+    };
+}
+
 /// The cargo target directories of the workspace `ws` (a path in each layer, `layers` topmost
 /// first), as workspace paths: a directory cargo made (`CACHEDIR.TAG` and `.rustc_info.json` in
 /// it) that the merge shows, at most `cargo_targets_depth` down, none inside another, none whose
@@ -3512,9 +3523,7 @@ fn cargoTargetsFound(
     var candidates: std.StringArrayHashMapUnmanaged(void) = .empty;
     var budget: u32 = cargo_targets_budget;
     for (layers) |l| {
-        const at = try std.fs.path.join(arena, &.{ l, ws });
-        const flags: std.Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
-        var dir = std.Io.Dir.cwd().openDir(io, at, flags) catch continue;
+        const dir: std.Io.Dir = .{ .handle = try openInLayer(arena, l, &.{ws}) orelse continue };
         defer dir.close(io);
         try cargoTagsIn(arena, io, dir, "", cargo_targets_depth, &candidates, &budget);
     }
@@ -14546,7 +14555,7 @@ test "native cargo target cache: a repo job finds the target directories the las
         "tar -cf /tmp/t.tar target && echo tar-has=$(tar -tf /tmp/t.tar | grep -c release/app)");
     const second = try runCachedJob(arena, cfg, testJob(&.{ build, read }), caches, .{});
     try expectLines(second.text, &.{
-        "Cargo target cache: sub/ws/target, target as this repository's earlier jobs left them",
+        "Cargo target cache: sub/ws/target, target as earlier jobs left them",
         "cargo: fresh v1",
         "cargo: fresh v1",
         "v1",
@@ -14616,6 +14625,68 @@ test "native cargo target cache: a repo job finds the target directories the las
         const r2 = try runCachedJob(arena, cfg, testJob(&.{as_runner}), caches, .{ .user = .runner });
         try expectLines(r2.text, &.{ "cargo: fresh r1", "sub runner" });
     }
+}
+
+test "native build caches: a pull request's jobs find what its own built, another's and the merge queue's do not" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    const caches: volumes.Options = .{
+        .package_caches = true,
+        .zig_local_cache = true,
+        .cargo_target_cache = true,
+    };
+    const build = testStep(fake_cargo ++ "cargo built\n" ++
+        "test -e $ZIG_LOCAL_CACHE_DIR/o && echo zig-fresh || echo zig-compiled\nmkdir -p $ZIG_LOCAL_CACHE_DIR/o");
+    for ([_]struct { ref: []const u8, trusted: bool = false, found: bool }{
+        .{ .ref = "refs/pull/7/merge", .found = false },
+        .{ .ref = "refs/pull/7/merge", .found = true },
+        .{ .ref = "refs/pull/8/merge", .found = false },
+        .{ .ref = "refs/heads/gh-readonly-queue/main/pr-7-abc", .found = false },
+        .{ .ref = "refs/heads/gh-readonly-queue/main/pr-7-abc", .found = false },
+        .{ .ref = "refs/heads/main", .trusted = true, .found = false },
+        .{ .ref = "refs/pull/7/merge", .found = true },
+    }) |run| {
+        var job = testJob(&.{build});
+        job.github.ref = run.ref;
+        job.github.event_name = if (std.mem.startsWith(u8, run.ref, "refs/pull/")) "pull_request" else "merge_group";
+        var with = caches;
+        with.trusted = run.trusted;
+        const got = try runCachedJob(arena, cfg, job, with, .{});
+        try expectLines(got.text, if (run.found)
+            &.{ "stdout] cargo: fresh built", "stdout] zig-fresh" }
+        else
+            &.{ "stdout] cargo: compiled", "stdout] zig-compiled" });
+    }
+}
+
+test "root runner: a target directory whose parent was a link in an earlier step is kept, and nothing behind the link changes" {
+    if (std.os.linux.geteuid() != 0) return error.SkipZigTest;
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try testConfig(arena, &tmp);
+    try tmp.dir.createDirPath(io, "behind/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "behind/deep/f", .data = "x" });
+    const behind = try tmp.dir.realPathFileAlloc(io, "behind", arena);
+    const before = try TreeSum.of(arena, behind);
+    const link = testStep(try std.fmt.allocPrint(arena, "ln -s {s} up # cargo", .{behind}));
+    const build = testStep("rm up; mkdir -p up/deep; touch up/other up/deep/CACHEDIR.TAG\n" ++
+        "echo '{}' > up/deep/.rustc_info.json; echo built > up/deep/app");
+    var job = testJob(&.{ link, build });
+    job.github.ref = "refs/pull/7/merge";
+    job.github.event_name = "pull_request";
+    const caches: volumes.Options = .{ .package_caches = true, .cargo_target_cache = true };
+    _ = try runCachedJob(arena, cfg, job, caches, .{});
+    try before.expectSame(arena);
+    job.steps = testJob(&.{testStep("cat up/deep/app # cargo")}).steps;
+    try expectLines((try runCachedJob(arena, cfg, job, caches, .{})).text, &.{"stdout] built"});
 }
 
 test "native cargo target cache under step caching: a re-run replays every step and leaves the slot alone, a new commit's build finds the last target, a replayed build holds it whole" {
@@ -14825,6 +14896,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
         .trusted = true,
         .zig_local_cache = true,
         .zig_local_cache_max_mb = 1,
+        .cargo_target_cache = true,
         .zig_seeds = &.{.{ .version = "0.0.1", .sha256 = "00" }},
     };
     var hostile_cfg = c.cfg;
@@ -14859,7 +14931,9 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     const seed_job = testJob(&.{testStep("echo secret > /root/.npm/trusted-secret # npm\n" ++
         "echo secret > $RUNNER_TOOL_CACHE/trusted-secret\n" ++
         "echo secret > /root/.cache/zig/p/trusted-secret # zig\n" ++
-        "echo secret > $ZIG_LOCAL_CACHE_DIR/trusted-secret")});
+        "echo secret > $ZIG_LOCAL_CACHE_DIR/trusted-secret\n" ++
+        "mkdir target && echo secret > target/own && touch target/CACHEDIR.TAG # cargo\n" ++
+        "echo '{}' > target/.rustc_info.json")});
     const seeded = try runCachedJob(arena, c.cfg, seed_job, caches, .{ .ran = "t0" });
     try expectSucceeded(seeded);
 
@@ -14867,7 +14941,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     const seeds_dir = try std.fmt.allocPrint(arena, "{s}/seeds", .{store});
     // Each volume's tree; the runner's own bookkeeping beside them (`.lock`, `.size`) is its own.
     var before_volumes: std.ArrayList(TreeSum) = .empty;
-    for ([_][]const u8{ "npm", "zig-packages", volumes.zig_local_part, "zig-builtin", "node-compile-cache" }) |name|
+    for ([_][]const u8{ "npm", "zig-packages", volumes.zig_local_part, "zig-builtin", "node-compile-cache", "cargo-target/root-0" }) |name|
         try before_volumes.append(arena, try TreeSum.of(arena, try std.fmt.allocPrint(arena, "{s}/{s}", .{ volumes_dir, name })));
     // The tool cache is a volume per image.
     const tool_dir = try std.fmt.allocPrint(arena, "{s}/toolcache", .{volumes_dir});
@@ -14891,6 +14965,9 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
         \\cat /shared/who > /root/.npm/head # npm
         \\cat /shared/who > $RUNNER_TOOL_CACHE/head
         \\cat /shared/who > /root/.cache/zig/p/head # zig
+        \\cat /shared/who > $ZIG_LOCAL_CACHE_DIR/head
+        \\mkdir -p target && cat /shared/who > target/head && touch target/CACHEDIR.TAG # cargo
+        \\echo '{{}}' > target/.rustc_info.json
         \\cat /shared/who > /root/.cache/zig/o/s/f
         \\cat /shared/who >> /etc/passwd
         \\ln -s /etc/passwd /root/.npm/link-abs
@@ -14914,6 +14991,8 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
         testStep("echo x >> /shared/b1; mkdir -p /tmp/k; echo layer > /tmp/k/f"),
         testStep("echo x >> /shared/b2; cat /tmp/k/f"),
     });
+    hostile.github.ref = "refs/pull/7/merge";
+    hostile.github.event_name = "pull_request";
     if (kind == .fork) hostile = try asFork(arena, hostile);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = who_file, .data = who_hostile ++ "\n" });
     const first = try runCachedJob(arena, hostile_cfg, hostile, hostile_caches, .{ .ran = "h1" });
@@ -14934,6 +15013,8 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     // The job did write, into volumes of its own scope: the attack reached what it could reach.
     const hostile_volumes = try std.fmt.allocPrint(arena, "{s}/volumes/o/r/untrusted", .{store});
     try std.testing.expectEqualStrings(who_hostile, try readTrimmed(arena, try std.fmt.allocPrint(arena, "{s}/npm/head", .{hostile_volumes})));
+    for ([_][]const u8{ "pr-7-" ++ volumes.zig_local_part, "pr-7-cargo-target/root-0/targets/target" }) |kept|
+        try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(arena, "{s}/{s}", .{ hostile_volumes, kept }), .{});
 
     // Nothing a trusted job shares has changed: its volumes, the rootfs and the Zig seed every
     // job starts from, the layers it published, and the runner's own state.
@@ -14954,6 +15035,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
     // step runs, and writes its own commit into the trusted volumes.
     var same = hostile;
     same.context_data = .null;
+    same.github.event_name = seed_job.github.event_name;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = who_file, .data = who_trusted ++ "\n" });
     const trusted = try runCachedJob(arena, c.cfg, same, caches, .{ .ran = "t1" });
     try expectSucceeded(trusted);
@@ -14984,7 +15066,7 @@ fn expectUntrustedLeavesTrustedAlone(arena: Allocator, kind: Untrusted) !void {
 
     // A trusted job that reads the caches finds the trusted ones only.
     const reader = testJob(&.{testStep("cat /root/.npm/head # npm\ncat $RUNNER_TOOL_CACHE/head\n" ++
-        "cat /root/.npm/trusted-secret")});
+        "cat /root/.npm/trusted-secret\ncat $ZIG_LOCAL_CACHE_DIR/head target/head # zig, cargo")});
     const read = try runCachedJob(arena, c.cfg, reader, caches, .{});
     try expectSucceeded(read);
     try expectLines(read.text, &.{ "stdout] " ++ who_trusted, "stdout] secret" });

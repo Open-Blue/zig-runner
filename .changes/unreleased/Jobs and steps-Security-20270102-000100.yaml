@@ -1,0 +1,6 @@
+component: Jobs and steps
+kind: Security
+body: On a root runner, keeping cargo's build output no longer follows a link a step made, so a job cannot change the owner of files outside it.
+time: 2027-01-02T00:01:00.000000-05:00
+custom:
+    PR: "1080"

@@ -127,7 +127,8 @@ Any other job fails before its first step, and its log says why. Use one machine
 
 A `*` means "run it, but do not trust it": those jobs get separate caches, which trusted jobs never
 read. They get no Docker API either, even where you turned it on. So a pull request cannot leave
-something behind that a release build picks up.
+something behind that a release build picks up. What Zig and cargo compiled for it is kept for its
+own next run only.
 
 Do not run pull requests from strangers' forks on a machine that holds anything of value. For a
 public repository, also set GitHub to ask for approval before it runs a fork's workflow.
@@ -164,7 +165,7 @@ This lasts until a reboot. To keep it, add the same table to `/etc/nftables.conf
 **`disk` fails when the disk is small.** The store holds images, layers and caches in
 `/var/lib/zig-runner/native`. It may grow to 34 GB, and it always leaves 10% of the disk free. Lower
 `RUNNER_NATIVE_STORE_MAX_MB`, `RUNNER_NATIVE_VOLUMES_MAX_MB` or `RUNNER_NATIVE_IMAGES_MAX_MB` (10,
-16 and 8 GB by default).
+16 and 8 GB by default). What pull requests compiled takes at most half of the second.
 
 ## Memory
 
