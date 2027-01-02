@@ -119,7 +119,7 @@ fn httpDate(v: []const u8) ?i64 {
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (Hinnant's algorithm).
-fn daysFromCivil(year: u16, month: u4, day: u5) i64 {
+pub fn daysFromCivil(year: u16, month: u4, day: u5) i64 {
     const y: i64 = @as(i64, year) - @intFromBool(month <= 2);
     const era = @divFloor(y, 400);
     const yoe = y - era * 400;

@@ -171,6 +171,8 @@ pub fn poolWith(c: Runner, n: u32, serving: anytype) !Exit {
     if (c.cfg.refuse_forks) try c.log.say("refusing every fork's pull request and workflow_run (RUNNER_REFUSE_FORKS)");
     if (trust.everything(refs) and trust.prodLabel(c.cfg.labels))
         sayLine(c, .warn, "prod_trusts_every_ref", "label=prod trusted_refs=*", .{});
+    if (c.cfg.provisioned_image == .pinned)
+        sayLine(c, .warn, "image_never_updated", "setting=RUNNER_PROVISIONED_IMAGE=pinned", .{});
     // Made once here and shared: each job's spool file is created in it (`SpoolDir`). One that is
     // not safe to use is said once and the jobs keep their logs in memory, as with no directory.
     const base = c.cfg.log_spool_dir;
@@ -976,7 +978,6 @@ const Warmer = struct {
             .package_caches = cfg.package_caches,
             .zig_seeds = zig_seeds,
             .step_user = cfg.step_user,
-            .provisioned_image = cfg.provisioned_image,
             .update_image = which == .image,
             .cancel = &w.cancel,
             .native = w.native,
@@ -3073,6 +3074,12 @@ test "the pool logs what it trusts once at startup, and warns when prod trusts e
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "trusting every ref") != null);
     const warning = "warn: kind=prod_trusts_every_ref label=prod trusted_refs=*";
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), warning) != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "image_never_updated") == null);
+
+    w.end = 0;
+    cfg.provisioned_image = .pinned;
+    _ = try pool(c, 0);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "warn: kind=image_never_updated") != null);
 }
 
 /// Stands for a platform's serving: one job counted, then a scrape of the address the pool said.

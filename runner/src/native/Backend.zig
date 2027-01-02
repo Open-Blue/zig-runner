@@ -93,7 +93,7 @@ registry_loopback: bool = false,
 /// `Config.add_via_proxy`.
 add_via_proxy: bool = false,
 /// `Config.provisioned_image` and `Config.provisioned_pins`.
-provisioned_image: bool = true,
+provisioned_image: provisioned.Setting = .updated,
 provisioned_pins: provisioned.Pins = provisioned.pinned,
 /// The job's image, once pulled (`prepareRootfs`); null with the operator's rootfs.
 image: ?oci.Image = null,
@@ -377,7 +377,7 @@ seed_ids: std.ArrayList([]const u8) = .empty,
 test_seed_script: ?[]const u8 = null,
 /// Tests: run instead of `set_up.update_script`.
 test_update_script: ?[]const u8 = null,
-/// An image provisioned here is updated first when it was last checked this long ago: the oldest a
+/// The default image is updated first when it was last checked this long ago: the oldest a
 /// job takes, or a day (`Warm.update_image`).
 image_max_age_s: i64 = provisioned.Kept.oldest_s,
 /// When the next daily update is due, of the images this has provisioned or found.
@@ -399,7 +399,7 @@ pub const Config = struct {
     /// Pull the pre-provisioned default image (`provisioned.zig`) instead of pulling Ubuntu and
     /// provisioning it, where `provisioned_pins` pins one (`RUNNER_PROVISIONED_IMAGE`). Failing to
     /// pull it provisions, as without.
-    provisioned_image: bool = true,
+    provisioned_image: provisioned.Setting = .updated,
     provisioned_pins: provisioned.Pins = provisioned.pinned,
     /// How long an image tag's resolution is reused (`RUNNER_IMAGE_TAG_TTL`).
     image_tag_ttl_s: u32 = oci.default_tag_ttl_s,
@@ -5736,7 +5736,10 @@ fn fetchRootfs(
     var t = phases.now();
     const release: ?job_steps.ubuntu.Release = if (provision_it) .of(image) else null;
     if (release) |r| if (try b.pullProvisioned(r, as_runner)) |img| {
-        _ = b.timings.since(arena, .image, t);
+        t = b.timings.since(arena, .image, t);
+        if (b.provisioned_image == .updated)
+            b.rootfs = try b.provisionFrom(img, .{ .published_s = b.provisioned_pins.made_s }, err_msg);
+        _ = b.timings.since(arena, .provision, t);
         return img;
     };
     const img = b.pullBefore(image, creds, deny, pull_deadline, true, &why) catch |e| {
@@ -5774,9 +5777,11 @@ const provisioned_pull_deadline: std.Io.Duration = .fromSeconds(5 * 60);
 /// `rootfs/<key>/rootfs`) shares, so `Store.rootfsFingerprint` and the step cache's keys never
 /// take one for the other. Null when none is pinned or the operator turned it off, and when the
 /// pull fails (the note says why): the caller pulls Ubuntu and provisions it with apt.
+///
+/// Its packages are as old as the release: `fetchRootfs` keeps them up to date (`provisionFrom`).
 fn pullProvisioned(b: *Backend, release: job_steps.ubuntu.Release, as_runner: bool) !?oci.Image {
     const arena = b.arena;
-    const ref = try provisioned.reference(arena, b.provisioned_image, b.provisioned_pins, .of(release, as_runner)) orelse
+    const ref = try provisioned.reference(arena, b.provisioned_image != .off, b.provisioned_pins, .of(release, as_runner)) orelse
         return null;
     var why: []const u8 = "";
     const img = b.pullBefore(ref, null, .none, provisioned_pull_deadline, false, &why) catch |e| {
@@ -6663,6 +6668,28 @@ fn pullInto(
 /// new tree, and the record beside the first (`<key>.current`) names the newest. Jobs under way
 /// keep theirs.
 fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const u8) ![]const u8 {
+    return b.provisionFrom(img, .{ .script = script }, err_msg);
+}
+
+/// What an image is before its first update.
+const Start = union(enum) {
+    /// The image with this run on it.
+    script: []const u8,
+    /// The image itself, published provisioned, with the packages of that day.
+    published_s: i64,
+};
+
+/// The name of `img` itself among the trees kept of it.
+fn ownTree(img: oci.Image) []const u8 {
+    return img.manifest["sha256:".len..];
+}
+
+fn treePath(b: *Backend, img: oci.Image, tree: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, tree, ownTree(img))) return img.rootfs;
+    return std.fmt.allocPrint(b.arena, "{s}/rootfs/{s}/rootfs", .{ b.store_cfg.root, tree });
+}
+
+fn provisionFrom(b: *Backend, img: oci.Image, start: Start, err_msg: *[]const u8) ![]const u8 {
     const arena = b.arena;
     var env: std.ArrayList([]const u8) = .empty;
     try env.appendSlice(arena, img.env);
@@ -6682,26 +6709,36 @@ fn provision(b: *Backend, img: oci.Image, script: []const u8, err_msg: *[]const 
     // under a key without it.
     ph.field(if (b.how.userns == .mapped) "owners" else "rootless");
     var kh: Store.KeyHasher = .init(.step);
-    kh.core(ph.final(), script, vars.items);
+    kh.core(ph.final(), switch (start) {
+        .script => |s| s,
+        .published_s => "",
+    }, vars.items);
     const key_hex = Store.hex(kh.final());
     const key: []const u8 = &key_hex;
     const record = try std.fmt.allocPrint(arena, "{s}/rootfs/{s}.current", .{ b.store_cfg.root, key });
-    const kept = try b.freshTree(record) orelse kept: {
+    const kept = try b.freshTree(img, record, start) orelse kept: {
         // One runner at a time makes or updates it; the others find what it made.
-        const lock = try ImageStore.lockDir(arena, b.io, record, 2);
+        const lock = ImageStore.lockDir(arena, b.io, record, 2) catch |e| {
+            if (e == error.Canceled) return e;
+            // A full disk, say: what there is will do.
+            var k = try b.keptTree(img, record, start) orelse return e;
+            k.tried_s = b.nowS();
+            logfmt.warn("image_update_failed", "err={t}", .{e});
+            break :kept k;
+        };
         defer lock.close(b.io);
-        if (try b.freshTree(record)) |k| break :kept k;
-        const k = try b.keptTree(record) orelse
-            try b.firstTree(record, key, img, script, env.items, err_msg);
+        if (try b.freshTree(img, record, start)) |k| break :kept k;
+        const k = try b.keptTree(img, record, start) orelse
+            try b.firstTree(record, key, img, start.script, env.items, err_msg);
         if (k.dueIn(b.nowS(), b.image_max_age_s) > 0) break :kept k;
-        break :kept try b.updateTree(record, k, env.items);
+        break :kept try b.updateTree(img, record, k, env.items);
     };
     try b.notes.append(arena, try std.fmt.allocPrint(arena, "Provisioned: the native layer {s}, packages checked for updates {s}", .{
         kept.tree[0..12], try kept.age(arena, b.nowS()),
     }));
     const due = kept.dueIn(b.nowS(), provisioned.Kept.daily_s);
     b.image_due_in_s = @min(b.image_due_in_s orelse due, due);
-    return std.fmt.allocPrint(arena, "{s}/rootfs/{s}/rootfs", .{ b.store_cfg.root, kept.tree });
+    return b.treePath(img, kept.tree);
 }
 
 fn nowS(b: *const Backend) i64 {
@@ -6709,18 +6746,28 @@ fn nowS(b: *const Backend) i64 {
 }
 
 /// `keptTree`, when no update of it is due.
-fn freshTree(b: *Backend, record: []const u8) !?provisioned.Kept {
-    const kept = try b.keptTree(record) orelse return null;
+fn freshTree(b: *Backend, img: oci.Image, record: []const u8, start: Start) !?provisioned.Kept {
+    const kept = try b.keptTree(img, record, start) orelse return null;
     return if (kept.dueIn(b.nowS(), b.image_max_age_s) > 0) kept else null;
 }
 
-/// The tree `record` names, held for the job, or null when there is none.
-fn keptTree(b: *Backend, record: []const u8) !?provisioned.Kept {
+/// The newest tree of `img`, held for the job: what `record` names, else the image itself when it is
+/// published provisioned. Null when it is still to be made.
+fn keptTree(b: *Backend, img: oci.Image, record: []const u8, start: Start) !?provisioned.Kept {
+    return try b.recordedTree(img, record) orelse switch (start) {
+        .script => null,
+        .published_s => |s| .{ .tree = ownTree(img), .checked_s = s },
+    };
+}
+
+fn recordedTree(b: *Backend, img: oci.Image, record: []const u8) !?provisioned.Kept {
     const text = std.Io.Dir.cwd().readFileAlloc(b.io, record, b.arena, .limited(256)) catch |e| switch (e) {
         error.Canceled, error.OutOfMemory => return e,
         else => return null,
     };
     const kept = provisioned.Kept.parse(text) orelse return null;
+    // Held already, as any pulled image is (`pullBefore`).
+    if (std.mem.eql(u8, kept.tree, ownTree(img))) return kept;
     const store: ImageStore = .{ .root = b.store_cfg.root };
     const lock = try store.hold(b.arena, b.io, "rootfs", kept.tree) orelse return null;
     try b.holdLock(lock);
@@ -6790,7 +6837,7 @@ fn firstTree(
 
 /// `old` with its packages updated (`set_up.update_script`), or `old` itself when they are the
 /// newest already, or when that cannot be found out: the job runs on what there is, and says so.
-fn updateTree(b: *Backend, record: []const u8, old: provisioned.Kept, env: []const []const u8) !provisioned.Kept {
+fn updateTree(b: *Backend, img: oci.Image, record: []const u8, old: provisioned.Kept, env: []const []const u8) !provisioned.Kept {
     const arena = b.arena;
     const began_s = b.nowS();
     var kh: Store.KeyHasher = .plain("an updated provisioning");
@@ -6800,7 +6847,7 @@ fn updateTree(b: *Backend, record: []const u8, old: provisioned.Kept, env: []con
     const store: ImageStore = .{ .root = b.store_cfg.root };
     var p: Provision = .{
         .b = b,
-        .lower = try std.fmt.allocPrint(arena, "{s}/rootfs/{s}/rootfs", .{ b.store_cfg.root, old.tree }),
+        .lower = try b.treePath(img, old.tree),
         .script = b.test_update_script orelse set_up.update_script,
         .env = env,
         .update = true,
@@ -12184,25 +12231,29 @@ test "native provisioning: a step on the pulled image, flattened and kept under 
     try std.testing.expect(std.mem.indexOf(u8, err_msg, "the reason (exit 7)") != null);
 }
 
-/// The one record of an image provisioned in `store`, its times replaced when `checked_s` is given.
-fn keptRecord(arena: Allocator, store: []const u8, checked_s: ?i64) !provisioned.Kept {
-    const io = std.testing.io;
+/// The one record of the default image's trees in `store`.
+fn recordPath(arena: Allocator, store: []const u8) ![]const u8 {
     const at = try std.fmt.allocPrint(arena, "{s}/rootfs", .{store});
-    var d = try std.Io.Dir.cwd().openDir(io, at, .{ .iterate = true });
-    defer d.close(io);
+    var d = try std.Io.Dir.cwd().openDir(std.testing.io, at, .{ .iterate = true });
+    defer d.close(std.testing.io);
     var it = d.iterate();
-    while (try it.next(io)) |e| {
-        if (!std.mem.endsWith(u8, e.name, ".current")) continue;
-        const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ at, e.name });
-        var kept = provisioned.Kept.parse(try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256))).?;
-        if (checked_s) |c| {
-            kept.checked_s = c;
-            kept.tried_s = 0;
-            try writeKept(io, path, kept);
-        }
-        return kept;
+    while (try it.next(std.testing.io)) |e| {
+        if (std.mem.endsWith(u8, e.name, ".current")) return std.fmt.allocPrint(arena, "{s}/{s}", .{ at, e.name });
     }
     return error.NoRecord;
+}
+
+/// What `recordPath` says, its times replaced when `checked_s` is given.
+fn keptRecord(arena: Allocator, store: []const u8, checked_s: ?i64) !provisioned.Kept {
+    const io = std.testing.io;
+    const path = try recordPath(arena, store);
+    var kept = provisioned.Kept.parse(try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256))).?;
+    if (checked_s) |c| {
+        kept.checked_s = c;
+        kept.tried_s = 0;
+        try writeKept(io, path, kept);
+    }
+    return kept;
 }
 
 test "native provisioning: an image not checked for too long is updated into a tree of its own, and used as it is when that fails" {
@@ -12836,6 +12887,7 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
     const repository = try server.image(arena, "test/base");
     const pins: provisioned.Pins = .{
         .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = fp, .digest = img.index } }),
+        .made_s = std.Io.Clock.real.now(std.testing.io).toSeconds(),
         .repository = repository,
     };
 
@@ -12850,7 +12902,7 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
         try std.testing.expect(std.mem.indexOf(u8, b.rootfs, "/oci/images/") != null);
         try std.testing.expectEqualStrings(got.rootfs, b.rootfs);
         try std.testing.expectEqualStrings("from the image\n", try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fmt.allocPrint(arena, "{s}/etc/marker", .{b.rootfs}), arena, .limited(64)));
-        const note = b.notes.getLast();
+        const note = b.notes.items[b.notes.items.len - 2];
         try std.testing.expect(std.mem.indexOf(u8, note, "Provisioned image: ") != null);
         try std.testing.expect(std.mem.indexOf(u8, note, "@" ++ "sha256:") != null);
         try std.testing.expect(std.mem.indexOf(u8, note, "Provisioned natively") == null);
@@ -12860,6 +12912,7 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
     // nothing is pulled, and nothing is said.
     const stale: provisioned.Pins = .{
         .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = "000000000000", .digest = img.index } }),
+        .made_s = pins.made_s,
         .repository = repository,
     };
     const before = server.requests.load(.acquire);
@@ -12870,7 +12923,7 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
         .{ .pins = pins, .on = false, .as_runner = false },
     }) |case| {
         cfg.provisioned_pins = case.pins;
-        cfg.provisioned_image = case.on;
+        cfg.provisioned_image = if (case.on) .updated else .off;
         var b = try init(arena, std.testing.io, std.testing.allocator, cfg);
         defer b.deinit();
         try std.testing.expect(try b.pullProvisioned(case.release, case.as_runner) == null);
@@ -12884,15 +12937,118 @@ test "native pre-provisioned image: pulled as the rootfs; nothing pinned, a stal
     const unseen = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     cfg.provisioned_pins = .{
         .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = fp, .digest = unseen } }),
+        .made_s = pins.made_s,
         .repository = "127.0.0.1:1/test/base",
     };
-    cfg.provisioned_image = true;
+    cfg.provisioned_image = .updated;
     var gone = try init(arena, std.testing.io, std.testing.allocator, cfg);
     defer gone.deinit();
     try std.testing.expect(try gone.pullProvisioned(.noble, false) == null);
     const said = gone.notes.getLast();
     try std.testing.expect(std.mem.indexOf(u8, said, "Provisioned image: could not pull 127.0.0.1:1/test/base:") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "provisioning with apt-get instead") != null);
+}
+
+test "the published default image is updated here as one provisioned here is, unless it is held at the release's" {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg = try testConfig(arena, &tmp);
+    const fp = try arena.dupe(u8, &provisioned.fingerprint(.@"24.04-root"));
+    const img = try testregistry.testImage(arena, "test/base", "1", try testImageLayers(arena), "\"PATH=/usr/bin:/bin\"", false);
+    var server: testregistry.Server = .{ .routes = img.routes };
+    try server.start();
+    defer server.stop();
+    const day = provisioned.Kept.daily_s;
+    const job = provisioned.Kept.oldest_s;
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    cfg.provisioned_pins = .{
+        .of = .initDefault(provisioned.none, .{ .@"24.04-root" = .{ .fingerprint = fp, .digest = img.index } }),
+        .made_s = now - 13 * day,
+        .repository = try server.image(arena, "test/base"),
+    };
+    const Got = struct {
+        rootfs: []const u8,
+        marker: []const u8,
+        notes: []const u8,
+        due_in_s: ?u64,
+
+        fn take(al: Allocator, c: Config, max_age_s: i64) !@This() {
+            var b = try init(al, std.testing.io, std.testing.allocator, c);
+            defer b.deinit();
+            b.image_max_age_s = max_age_s;
+            var why: []const u8 = "";
+            _ = try b.fetchRootfs(job_steps.default_image, null, .none, true, false, &why);
+            const marker = try std.fmt.allocPrint(al, "{s}/etc/marker", .{b.rootfs});
+            return .{
+                .rootfs = b.rootfs,
+                .marker = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, marker, al, .limited(64)),
+                .notes = try std.mem.join(al, "\n", b.notes.items),
+                .due_in_s = b.image_due_in_s,
+            };
+        }
+
+        fn says(g: @This(), what: []const u8) !void {
+            try std.testing.expect(std.mem.indexOf(u8, g.notes, what) != null);
+        }
+    };
+    const as_published = "from the image\n";
+
+    // 13 days old: a job takes it as it is, and says how old. The daily look is due.
+    cfg.test_update_script = "echo updated > /etc/marker";
+    const young = try Got.take(arena, cfg, job);
+    try std.testing.expectEqualStrings(as_published, young.marker);
+    try young.says("13 days ago");
+    try std.testing.expectEqual(@as(?u64, 0), young.due_in_s);
+
+    // Held at the release's image, it is never updated, nor looked at.
+    cfg.provisioned_image = .pinned;
+    const held = try Got.take(arena, cfg, day);
+    try std.testing.expectEqualStrings(as_published, held.marker);
+    try std.testing.expectEqual(@as(?u64, null), held.due_in_s);
+    cfg.provisioned_image = .updated;
+
+    // It cannot be updated, or nothing can be written beside it: the image itself. A failed update is
+    // not tried again by the next job.
+    cfg.provisioned_pins.made_s = now - 14 * day;
+    cfg.test_update_script = "echo no mirror; exit 100";
+    const offline = try Got.take(arena, cfg, job);
+    try std.testing.expectEqualStrings(young.rootfs, offline.rootfs);
+    try offline.says("could not be updated (no mirror (exit 100))");
+    cfg.test_update_script = "echo updated > /etc/marker";
+    try std.testing.expectEqualStrings(young.rootfs, (try Got.take(arena, cfg, job)).rootfs);
+    const record = try recordPath(arena, cfg.store);
+    const lock = try std.fmt.allocPrint(arena, "{s}.lock", .{record});
+    _ = try keptRecord(arena, cfg.store, now - 14 * day);
+    try std.Io.Dir.cwd().createDirPath(io, lock);
+    const full = try Got.take(arena, cfg, job);
+    try std.testing.expectEqualStrings(young.rootfs, full.rootfs);
+    try std.testing.expect(full.due_in_s.? > provisioned.Kept.retry_s - 60);
+
+    // A fresh one is taken without the lock, which the daily update may hold for as long as apt takes:
+    // had this asked for it, the failure would put the next look an hour off.
+    try std.Io.Dir.cwd().deleteFile(io, record);
+    cfg.provisioned_pins.made_s = now - 13 * day;
+    try std.testing.expectEqual(@as(?u64, 0), (try Got.take(arena, cfg, job)).due_in_s);
+    try std.Io.Dir.cwd().deleteTree(io, lock);
+    cfg.provisioned_pins.made_s = now - 14 * day;
+
+    // Nothing to update: the same tree, so what steps stored on it still counts, and checked now.
+    cfg.test_update_script = std.fmt.comptimePrint("echo updated > /etc/marker; exit {d}", .{set_up.up_to_date_code});
+    const same = try Got.take(arena, cfg, job);
+    try std.testing.expectEqualStrings(young.rootfs, same.rootfs);
+    try same.says("checked for updates 0 h ago");
+
+    // Updates: a tree of its own, which the next jobs start from too.
+    cfg.test_update_script = "echo updated > /etc/marker";
+    _ = try keptRecord(arena, cfg.store, now - day);
+    const updated = try Got.take(arena, cfg, day);
+    try std.testing.expectEqualStrings("updated\n", updated.marker);
+    try std.testing.expect(updated.due_in_s.? > day - 3600);
+    try std.testing.expectEqualStrings(updated.rootfs, (try Got.take(arena, cfg, job)).rootfs);
 }
 
 /// A runner's job ends, again and again, while the test's job runs: what it holds must stay.
@@ -13232,7 +13388,8 @@ fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !voi
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg = try testConfig(arena, &tmp);
-    cfg.provisioned_image = ready;
+    cfg.provisioned_image = if (ready) .updated else .off;
+    cfg.provisioned_pins.made_s = std.Io.Clock.real.now(std.testing.io).toSeconds();
     // No operator rootfs, nor the tests' binds: the image as pulled, provisioned.
     cfg.rootfs = "";
     cfg.binds = &.{};
@@ -13312,9 +13469,9 @@ fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !voi
     try std.testing.expect(std.mem.indexOf(u8, text, "s3cr3t") == null);
     for ([_]job_steps.Outcome{ .success, .success, .failure, .failure, .failure }, res.steps[0..5]) |want, st|
         try std.testing.expectEqual(want, st.outcome);
-    if (ready) return;
     // A day later the pre-warm asks Ubuntu's archive for updates, and weeks later a job does.
     const now = std.Io.Clock.real.now(std.testing.io).toSeconds();
+    cfg.provisioned_pins.made_s = now - provisioned.Kept.daily_s;
     const opts: job_steps.Options = .{
         .native = cfg,
         .image = release.image(),
@@ -13322,7 +13479,7 @@ fn defaultImageJob(comptime release: job_steps.ubuntu.Release, ready: bool) !voi
         .gpa = std.testing.allocator,
         .update_image = true,
     };
-    _ = try keptRecord(arena, cfg.store, now - provisioned.Kept.daily_s);
+    if (!ready) _ = try keptRecord(arena, cfg.store, now - provisioned.Kept.daily_s);
     const Go = struct {
         fn yes(_: *anyopaque) bool {
             return true;

@@ -1,16 +1,17 @@
 ---
 status: accepted
 date: 2027-01-02
-issues: [1083]
+issues: [1083, 1086]
 ---
 
-# 42. An image the runner made itself gets Ubuntu's updates
+# 42. The runner keeps the default image's packages up to date
 
 ## Why
 
-When the published default image cannot be pulled, or `RUNNER_PROVISIONED_IMAGE=false`, the runner
-makes the image itself with `apt-get`. It kept the result until something evicted it. A machine that
-ran for two months gave its jobs a two-month-old OpenSSL.
+The default image is pinned in the release, so its packages were as old as the release. Where it
+cannot be pulled, or with `RUNNER_PROVISIONED_IMAGE=false`, the runner makes it with `apt-get` and
+kept that until something evicted it. Either way, a runner that nobody updated for two months gave
+its jobs a two-month-old OpenSSL.
 
 ## Decision
 
@@ -30,4 +31,12 @@ is, "Set up job" says so, and the next try is an hour later.
   beside one.
 - A package list that cannot be fetched fails the update, and the first installation too. By default
   `apt-get update` only warns, and the image would lack fixes without anyone knowing.
-- The published image is not updated this way yet. It is as old as the runner's release.
+- Two machines may have different versions of a package, until both have looked that day.
+- Looking costs about 35 MB of package lists a day for each Ubuntu version the pool offers.
+- `RUNNER_PROVISIONED_IMAGE=pinned` keeps the published image as it is. The runner warns at its start.
+
+## What else was tried
+
+A workflow that publishes an updated image every day, which runners take if its signature is good
+(#1085). The runner keeps no layers, so each update downloaded the whole image, about 650 MB, for 3 MB
+of packages. It also needed the workflow, a signature check and Sigstore's keys in the runner.
