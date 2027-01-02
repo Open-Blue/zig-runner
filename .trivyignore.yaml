@@ -5,7 +5,11 @@ misconfigurations:
       The runner in this image is a root one: it makes its jobs' sandboxes itself (namespaces, overlay
       mounts, cgroups, nftables), and gives each job user ids of its own, which takes root.
   - id: DS-0002
-    paths: ["runner/provisioned.Dockerfile", "provisioned.Dockerfile"]
+    paths:
+      - runner/provisioned.Dockerfile
+      - provisioned.Dockerfile
+      - runner/image-updates.Dockerfile
+      - image-updates.Dockerfile
     statement: >-
       This is the job base image, not a service: it is built to be run as root by the runner, which
       installs the packages as root, and `provision_runner_script` adds the step user itself. A

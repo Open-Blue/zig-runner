@@ -62,6 +62,8 @@ pub const Variant = enum {
     }
 };
 
+pub const update_script = set_up.update_script;
+
 const fingerprint_len = 12;
 
 /// How the workflow packs the image (provisioned-image.yml), and the day `provisioned-pin.sh refresh`

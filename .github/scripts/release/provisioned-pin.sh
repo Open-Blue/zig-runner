@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
-pin_file=runner/src/steps/provisioned_pin.zig
+pin_file=${PIN_FILE:-runner/src/steps/provisioned_pin.zig}
 ubuntu_file=runner/src/steps/ubuntu.zig
 layout_file=runner/src/steps/provisioned.zig
 registry=https://ghcr.io/v2/open-blue/zig-runner-base
@@ -153,6 +153,7 @@ update() {
 
 case ${1:-} in
 fingerprints) fingerprints ;;
+pin) echo "$(pin_of "$2" fingerprint) $(pin_of "$2" digest)" ;;
 refresh) refresh ;;
 update) update ;;
 check)
@@ -163,7 +164,7 @@ check)
 	done
 	;;
 *)
-	echo "usage: provisioned-pin.sh check | fingerprints | refresh | update" >&2
+	echo "usage: provisioned-pin.sh check | fingerprints | pin VARIANT | refresh | update" >&2
 	exit 2
 	;;
 esac

@@ -4,7 +4,7 @@
 const std = @import("std");
 const provisioned = @import("runner").provisioned;
 
-const Plan = struct { base: []const u8, fingerprint: []const u8, script: []const u8 };
+const Plan = struct { base: []const u8, fingerprint: []const u8, script: []const u8, update: []const u8 };
 
 pub fn main(init: std.process.Init) !void {
     var plans: std.enums.EnumFieldStruct(provisioned.Variant, Plan, null) = undefined;
@@ -14,6 +14,7 @@ pub fn main(init: std.process.Init) !void {
             .base = v.release().image(),
             .fingerprint = try init.arena.allocator().dupe(u8, &fingerprint),
             .script = v.script(),
+            .update = provisioned.update_script,
         };
     }
     var buf: [4096]u8 = undefined;
